@@ -640,7 +640,8 @@ def build_package_impl(pkg_name: str, packages_dir: str, build_dir: str, output_
 
     if is_stale:
         print(f"{prefix}Manifest or sources modified, recompiling...")
-        os.remove(tarball_path)
+        if os.path.lexists(tarball_path):
+            os.unlink(tarball_path)
 
 
     print(f"{prefix}Compiling {pkg_name}-{pkg_version} (group: {pkg_group})...")
@@ -747,6 +748,8 @@ def build_package_impl(pkg_name: str, packages_dir: str, build_dir: str, output_
         f.write(ledger_content)
 
     os.makedirs(output_dir, exist_ok=True)
+    if os.path.lexists(tarball_path):
+        os.unlink(tarball_path)
     print(f"{prefix}Creating tarball: {tarball_name}")
     subprocess.run(["tar", "-czf", tarball_path, "-C", staging_dir, "."], check=True)
 
