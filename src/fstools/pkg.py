@@ -1289,3 +1289,287 @@ def audit_cmd(ctx, pkgname: Optional[str], all_pkgs: bool, as_json: bool):
             click.echo(f"✗ {r['package']} ({r['version']}): CVEs {', '.join(vulns)}{warn}")
         else:
             click.echo(f"✓ {r['package']} ({r['version']}): 0 known CVEs{warn}")
+
+
+# ==============================================================================
+# Operational Logic & CLI: CHECK-UPDATES
+# ==============================================================================
+
+_PRERELEASE_RE = re.compile(r"(?i)(?:alpha|beta|rc\d*|pre\d*|dev\d*|snapshot|git|test)")
+_GITHUB_URL_RE = re.compile(r"^https?://github\.com/([^/]+)/([^/]+)/")
+_ARCHIVE_EXT_RE = r"(?:\.tar\.(?:xz|gz|bz2|zst|lz)|\.tgz|\.pem)"
+
+
+def parse_version_tuple(ver: str) -> tuple:
+    """Convert a version string into a comparable tuple of (int_or_str) parts."""
+    cleaned = re.sub(r"-r\d+$", "", ver.strip())
+    parts: list[tuple[int, object]] = []
+    for token in re.split(r"[.\-_]+", cleaned):
+        if not token:
+            continue
+        if token.isdigit():
+            parts.append((0, int(token)))
+        else:
+            m = re.match(r"^(\d+)(.*)$", token)
+            if m:
+                parts.append((0, int(m.group(1))))
+                if m.group(2):
+                    parts.append((1, m.group(2).lower()))
+            else:
+                parts.append((1, token.lower()))
+    return tuple(parts)
+
+
+def is_newer_version(current: str, candidate: str) -> bool:
+    """Return True if candidate is strictly newer than current."""
+    cur_clean = re.sub(r"-r\d+$", "", current.strip()).replace("-", ".")
+    cand_clean = re.sub(r"-r\d+$", "", candidate.strip()).replace("-", ".")
+    if cur_clean == cand_clean:
+        return False
+    return parse_version_tuple(cand_clean) > parse_version_tuple(cur_clean)
+
+
+def _http_get_text(url: str, timeout: int = 10) -> str:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "freeside-fstools/1.1 (+https://github.com/freeside-os)"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(512 * 1024).decode("utf-8", errors="replace")
+
+
+def _extract_versions_from_directory_html(html: str, prefix: str, *, date_based: bool = False) -> list[str]:
+    escaped = re.escape(prefix)
+    if date_based:
+        pat = re.compile(rf"{escaped}-(\d{{4}}-\d{{2}}-\d{{2}}){_ARCHIVE_EXT_RE}")
+    else:
+        pat = re.compile(
+            rf"{escaped}-(\d+(?:\.\d+)+(?:[a-z]\d*)?){_ARCHIVE_EXT_RE}",
+            re.IGNORECASE,
+        )
+    found: set[str] = set()
+    for match in pat.finditer(html):
+        ver = match.group(1)
+        if _PRERELEASE_RE.search(ver):
+            continue
+        found.add(ver)
+    return sorted(found, key=parse_version_tuple)
+
+
+def _check_single_package_update(
+    name: str,
+    manifest: PackageManifest,
+    *,
+    timeout: int = 10,
+    fetcher=_http_get_text,
+) -> Dict[str, object]:
+    current = manifest.package.version
+    remote_urls = [s.url for s in manifest.sources if s.url and s.url.startswith(("http://", "https://"))]
+    primary_url = remote_urls[0] if remote_urls else ""
+
+    if not primary_url:
+        return {
+            "package": name,
+            "group": manifest.package.group or "",
+            "current": current,
+            "latest": None,
+            "status": "local",
+            "source_url": "",
+            "note": "local-only sources",
+        }
+
+    try:
+        gh = _GITHUB_URL_RE.match(primary_url)
+        if gh:
+            owner, repo = gh.group(1), gh.group(2)
+            latest: Optional[str] = None
+            try:
+                rel_data = json.loads(
+                    fetcher(f"https://api.github.com/repos/{owner}/{repo}/releases/latest", timeout=timeout)
+                )
+                tag = str(rel_data.get("tag_name") or "").strip()
+                if tag and not _PRERELEASE_RE.search(tag):
+                    latest = re.sub(rf"^(?:{re.escape(repo)}[-_]|v)", "", tag, flags=re.IGNORECASE)
+            except Exception:
+                pass
+            if not latest:
+                tags_data = json.loads(
+                    fetcher(f"https://api.github.com/repos/{owner}/{repo}/tags?per_page=15", timeout=timeout)
+                )
+                candidates = []
+                for item in tags_data if isinstance(tags_data, list) else []:
+                    tag = str(item.get("name") or "").strip()
+                    if not tag or _PRERELEASE_RE.search(tag):
+                        continue
+                    stripped = re.sub(rf"^(?:{re.escape(repo)}[-_]|v)", "", tag, flags=re.IGNORECASE)
+                    if re.match(r"^\d+(?:\.\d+)+$", stripped):
+                        candidates.append(stripped)
+                if candidates:
+                    latest = sorted(candidates, key=parse_version_tuple)[-1]
+            if latest:
+                status = "outdated" if is_newer_version(current, latest) else "up_to_date"
+                return {
+                    "package": name,
+                    "group": manifest.package.group or "",
+                    "current": current,
+                    "latest": latest,
+                    "status": status,
+                    "source_url": primary_url,
+                    "note": f"github:{owner}/{repo}",
+                }
+
+        # Directory index heuristic for tarballs and dated PEMs (GNU, kernel.org, curl.se, etc.)
+        filename = primary_url.rstrip("/").rsplit("/", 1)[-1]
+        parent_url = primary_url.rsplit("/", 1)[0] + "/"
+        is_dated = bool(re.search(r"-\d{4}-\d{2}-\d{2}\.", filename))
+        m_prefix = re.match(r"^([A-Za-z0-9_+]+?)-(\d[\d.\-_]*)" + _ARCHIVE_EXT_RE + r"$", filename)
+        if m_prefix:
+            prefix = m_prefix.group(1)
+            # If parent path ends in the version directory itself (e.g. python.org/ftp/python/3.12.11/),
+            # check the grandparent directory for version subdirectories.
+            parent_seg = parent_url.rstrip("/").rsplit("/", 1)[-1]
+            if parent_seg == current or parent_seg == f"v{current}":
+                grandparent_url = parent_url.rstrip("/").rsplit("/", 1)[0] + "/"
+                html = fetcher(grandparent_url, timeout=timeout)
+                dir_vers = [
+                    m.group(1)
+                    for m in re.finditer(r'href="(\d+\.\d+(?:\.\d+)?)/"', html)
+                    if not _PRERELEASE_RE.search(m.group(1))
+                ]
+                if dir_vers:
+                    latest = sorted(set(dir_vers), key=parse_version_tuple)[-1]
+                    status = "outdated" if is_newer_version(current, latest) else "up_to_date"
+                    return {
+                        "package": name,
+                        "group": manifest.package.group or "",
+                        "current": current,
+                        "latest": latest,
+                        "status": status,
+                        "source_url": primary_url,
+                        "note": grandparent_url,
+                    }
+            html = fetcher(parent_url, timeout=timeout)
+            versions = _extract_versions_from_directory_html(html, prefix, date_based=is_dated)
+            if versions:
+                latest_raw = versions[-1]
+                latest_norm = latest_raw.replace("-", ".") if is_dated else latest_raw
+                status = "outdated" if is_newer_version(current, latest_norm) else "up_to_date"
+                return {
+                    "package": name,
+                    "group": manifest.package.group or "",
+                    "current": current,
+                    "latest": latest_norm,
+                    "status": status,
+                    "source_url": primary_url,
+                    "note": parent_url,
+                }
+
+        return {
+            "package": name,
+            "group": manifest.package.group or "",
+            "current": current,
+            "latest": None,
+            "status": "unknown",
+            "source_url": primary_url,
+            "note": "could not auto-detect upstream version from source URL",
+        }
+    except Exception as exc:
+        return {
+            "package": name,
+            "group": manifest.package.group or "",
+            "current": current,
+            "latest": None,
+            "status": "unknown",
+            "source_url": primary_url,
+            "note": str(exc),
+        }
+
+
+def check_package_updates(
+    manifests: Dict[str, PackageManifest],
+    targets: List[str],
+    *,
+    timeout: int = 10,
+    max_workers: int = 8,
+    fetcher=_http_get_text,
+) -> List[Dict[str, object]]:
+    """Check upstream versions for a list of packages concurrently."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not targets:
+        return []
+    workers = max(1, min(max_workers, len(targets)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            name: pool.submit(
+                _check_single_package_update,
+                name,
+                manifests[name],
+                timeout=timeout,
+                fetcher=fetcher,
+            )
+            for name in targets
+            if name in manifests
+        }
+        results = [futures[name].result() for name in targets if name in futures]
+    order = {"outdated": 0, "unknown": 1, "up_to_date": 2, "local": 3}
+    results.sort(key=lambda r: (order.get(str(r["status"]), 9), str(r["package"])))
+    return results
+
+
+@pkg_group.command(name="check-updates")
+@click.argument("pkgname", required=False)
+@click.option("--group", default=None, help="Check all packages in a specific group (e.g. base).")
+@click.option("--all", "all_pkgs", is_flag=True, help="Check all packages in the repository.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON output.")
+@click.option("--timeout", default=10, show_default=True, type=int, help="Per-request HTTP timeout in seconds.")
+@click.pass_context
+def check_updates_cmd(ctx, pkgname: Optional[str], group: Optional[str], all_pkgs: bool, as_json: bool, timeout: int):
+    """Check upstream versions in parallel for a package, group, or all packages."""
+    cfg = ctx.obj["CONFIG"]
+    manifests = load_all_manifests_safe(cfg.packages_dir)
+
+    if pkgname:
+        targets = [pkgname] if pkgname in manifests else []
+    elif group:
+        targets = sorted(
+            name for name, m in manifests.items() if m.package.group == group
+        )
+    else:
+        targets = sorted(manifests.keys())
+
+    if not targets:
+        click.secho("No matching packages found to check.", err=True, fg="red")
+        sys.exit(1)
+
+    results = check_package_updates(manifests, targets, timeout=timeout)
+    counts = {
+        "outdated": sum(1 for r in results if r["status"] == "outdated"),
+        "up_to_date": sum(1 for r in results if r["status"] == "up_to_date"),
+        "local": sum(1 for r in results if r["status"] == "local"),
+        "unknown": sum(1 for r in results if r["status"] == "unknown"),
+    }
+
+    if as_json:
+        click.echo(json.dumps({"counts": counts, "packages": results}, indent=2))
+        return
+
+    click.echo(
+        f"Checked {len(results)} package(s): "
+        f"{counts['outdated']} outdated, {counts['up_to_date']} up-to-date, "
+        f"{counts['local']} local, {counts['unknown']} unknown."
+    )
+    for r in results:
+        st = r["status"]
+        pkg = r["package"]
+        cur = r["current"]
+        lat = r["latest"]
+        url = r["source_url"]
+        if st == "outdated":
+            click.echo(f"↑ {pkg:<22} {cur} -> {lat}  ({url})")
+        elif st == "up_to_date":
+            click.echo(f"✓ {pkg:<22} {cur} (up-to-date)")
+        elif st == "local":
+            click.echo(f"- {pkg:<22} {cur} (local-only)")
+        else:
+            click.echo(f"? {pkg:<22} {cur} (unknown: {r['note']})  [{url}]")

@@ -174,3 +174,64 @@ def test_justfile_build_computes_checksum_after_copy():
     assert sed_cmd in content
     assert content.index(copy_cmd) < content.index(checksum_cmd) < content.index(sed_cmd)
 
+
+def test_check_package_updates_strategies():
+    import json
+    from fstools.pkg import (
+        PackageInfo,
+        PackageManifest,
+        SourceInfo,
+        check_package_updates,
+        is_newer_version,
+    )
+
+    assert is_newer_version("5.2.21", "5.2.37") is True
+    assert is_newer_version("3.12", "3.12") is False
+    assert is_newer_version("3.48.0-r1", "3.48.0") is False
+    assert is_newer_version("2024.07.02", "2025.02.25") is True
+
+    manifests = {
+        "base-files": PackageManifest(
+            package=PackageInfo(name="base-files", version="1.1.0", description="", group="base"),
+            sources=[SourceInfo(file="base-files-1.1.0.tar.gz")],
+        ),
+        "bash": PackageManifest(
+            package=PackageInfo(name="bash", version="5.2.21", description="", group="base"),
+            sources=[SourceInfo(url="https://ftp.gnu.org/gnu/bash/bash-5.2.21.tar.gz")],
+        ),
+        "zlib": PackageManifest(
+            package=PackageInfo(name="zlib", version="1.3.1", description="", group="base"),
+            sources=[SourceInfo(url="https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.xz")],
+        ),
+        "python3": PackageManifest(
+            package=PackageInfo(name="python3", version="3.12.11", description="", group="base"),
+            sources=[SourceInfo(url="https://www.python.org/ftp/python/3.12.11/Python-3.12.11.tar.xz")],
+        ),
+    }
+
+    def fake_fetcher(url: str, timeout: int = 10) -> str:
+        if url == "https://ftp.gnu.org/gnu/bash/":
+            return '<a href="bash-5.2.21.tar.gz"></a><a href="bash-5.2.37.tar.gz"></a><a href="bash-5.3-rc1.tar.gz"></a>'
+        if url == "https://api.github.com/repos/madler/zlib/releases/latest":
+            return json.dumps({"tag_name": "v1.3.2"})
+        if url == "https://www.python.org/ftp/python/":
+            return '<a href="3.12.11/"></a><a href="3.13.3/"></a>'
+        raise RuntimeError(f"unexpected url: {url}")
+
+    res = check_package_updates(
+        manifests,
+        ["base-files", "bash", "zlib", "python3"],
+        fetcher=fake_fetcher,
+    )
+    by_pkg = {r["package"]: r for r in res}
+    assert by_pkg["base-files"]["status"] == "local"
+    assert by_pkg["bash"]["status"] == "outdated"
+    assert by_pkg["bash"]["latest"] == "5.2.37"
+    assert by_pkg["zlib"]["status"] == "outdated"
+    assert by_pkg["zlib"]["latest"] == "1.3.2"
+    assert by_pkg["python3"]["status"] == "outdated"
+    assert by_pkg["python3"]["latest"] == "3.13.3"
+    # Outdated sorted first
+    assert res[0]["status"] == "outdated"
+
+
