@@ -548,18 +548,20 @@ def generate_files_ledger(staging_dir: str) -> str:
 
 
 def install_package(tarball_path: str, prefix: str = ""):
-    """Installs a compiled package tarball into the container root /."""
+    """Installs a compiled package tarball into the container root /.
+
+    Skips only the base ``musl-<version>`` package (already present in the
+    sandbox) so companion packages like ``musl-fts`` and ``musl-obstack``
+    are still installed.
+    """
     pkg_basename = os.path.basename(tarball_path)
-    if pkg_basename.startswith("musl-"):
+    if re.match(r"^musl-\d", pkg_basename):
         print(f"{prefix}Skipping installation of {pkg_basename} (base C library already present in sandbox)")
         return
     print(f"{prefix}Installing {pkg_basename}")
     from fstools.image import extract_package_tarball
     extract_package_tarball(tarball_path, "/")
 
-
-
-    
     usr_sbin = "/usr/sbin"
     if os.path.exists(usr_sbin) and not os.path.islink(usr_sbin):
         usr_bin = "/usr/bin"

@@ -23,8 +23,9 @@ build:
     @echo "=== [fstools] Copying fstools to package directory ==="
     cp "{{root_build}}/fstools" "{{packages_dir}}/fstools/fstools"
     @echo "=== [fstools] Updating packages/fstools/package.manifest ==="
-    @echo "New checksum: {{ sha256_file(packages_dir + "/fstools/fstools") }}"
-    sed -i -E 's/value = "[a-f0-9]{64}"/value = "{{ sha256_file(packages_dir + "/fstools/fstools") }}"/g' "{{packages_dir}}/fstools/package.manifest"
+    @checksum="$(sha256sum "{{packages_dir}}/fstools/fstools" | awk '{print $1}')" && \
+        echo "New checksum: $checksum" && \
+        sed -i -E "s/value = \"[a-f0-9]{64}\"/value = \"$checksum\"/g" "{{packages_dir}}/fstools/package.manifest"
     @echo "=== [fstools] Removing stale package tarballs ==="
     rm -f "{{root_build}}/packages/fstools-"*.tar.gz
     @echo "=== [fstools] Build completed successfully ==="

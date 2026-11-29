@@ -125,3 +125,52 @@ def test_pkg_audit_json(tmp_path, monkeypatch):
     assert result.exit_code == 0
     assert "CVE-2026-0001" in result.output
     assert '"package": "demo"' in result.output
+
+
+def test_install_package_skips_only_base_musl(monkeypatch):
+    import fstools.image as image_mod
+    import fstools.pkg as pkg_mod
+
+    calls = []
+    monkeypatch.setattr(
+        image_mod,
+        "extract_package_tarball",
+        lambda tarball_path, dest_dir: calls.append((tarball_path, dest_dir)),
+    )
+    monkeypatch.setattr(os.path, "exists", lambda path: False)
+
+    pkg_mod.install_package("/tmp/musl-1.2.6-1.tar.gz")
+    assert calls == []
+
+    pkg_mod.install_package("/tmp/musl-fts-1.2.7-1.tar.gz")
+    assert calls == [("/tmp/musl-fts-1.2.7-1.tar.gz", "/")]
+
+    pkg_mod.install_package("/tmp/musl-obstack-1.1-1.tar.gz")
+    assert calls == [
+        ("/tmp/musl-fts-1.2.7-1.tar.gz", "/"),
+        ("/tmp/musl-obstack-1.1-1.tar.gz", "/"),
+    ]
+
+    pkg_mod.install_package("/tmp/musl-utils-1.0.0-1.tar.gz")
+    assert calls == [
+        ("/tmp/musl-fts-1.2.7-1.tar.gz", "/"),
+        ("/tmp/musl-obstack-1.1-1.tar.gz", "/"),
+        ("/tmp/musl-utils-1.0.0-1.tar.gz", "/"),
+    ]
+
+
+def test_justfile_build_computes_checksum_after_copy():
+    from pathlib import Path
+
+    justfile_path = Path(__file__).resolve().parents[1] / "justfile"
+    content = justfile_path.read_text(encoding="utf-8")
+
+    copy_cmd = 'cp "{{root_build}}/fstools" "{{packages_dir}}/fstools/fstools"'
+    checksum_cmd = '@checksum="$(sha256sum "{{packages_dir}}/fstools/fstools" | awk \'{print $1}\')" &&'
+    sed_cmd = 'sed -i -E "s/value = \\"[a-f0-9]{64}\\"/value = \\"$checksum\\"/g" "{{packages_dir}}/fstools/package.manifest"'
+
+    assert copy_cmd in content
+    assert checksum_cmd in content
+    assert sed_cmd in content
+    assert content.index(copy_cmd) < content.index(checksum_cmd) < content.index(sed_cmd)
+
