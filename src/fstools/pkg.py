@@ -626,6 +626,9 @@ def check_package_staleness(
     manifest: PackageManifest,
     packages_dir: str,
     output_dir: str,
+    pkg_name: Optional[str] = None,
+    rebuilt_packages: Optional[Set[str]] = None,
+    manifests: Optional[Dict[str, PackageManifest]] = None,
 ) -> Optional[str]:
     """Returns a human-readable reason if an existing tarball is stale, or None if up-to-date."""
     if not os.path.isfile(tarball_path):
@@ -647,12 +650,23 @@ def check_package_staleness(
             if os.path.exists(src_file_path) and os.path.getmtime(src_file_path) > tarball_mtime:
                 return f"local source '{source.file}' modified"
 
-    all_deps = list(dict.fromkeys(list(manifest.package.dependencies) + list(manifest.build.dependencies)))
-    for dep in all_deps:
-        dep_manifest_path = os.path.join(packages_dir, dep, "package.manifest")
-        if not os.path.isfile(dep_manifest_path):
+    target_pkg = pkg_name or manifest.package.name
+    effective_manifests = manifests
+    if effective_manifests is None:
+        effective_manifests = load_all_manifests_safe(packages_dir)
+    if target_pkg not in effective_manifests:
+        effective_manifests = {**effective_manifests, target_pkg: manifest}
+
+    transitive_deps: Set[str] = set()
+    collect_deps(target_pkg, effective_manifests, transitive_deps)
+    transitive_deps.discard(target_pkg)
+
+    for dep in sorted(transitive_deps):
+        if rebuilt_packages and dep in rebuilt_packages:
+            return f"dependency '{dep}' rebuilt in current run"
+        dep_manifest = effective_manifests.get(dep)
+        if dep_manifest is None:
             continue
-        dep_manifest = load_manifest(dep_manifest_path)
         dep_tarball_name = f"{dep}-{dep_manifest.package.version}-1.tar.gz"
         dep_tarball_path = os.path.join(output_dir, dep_tarball_name)
         if os.path.isfile(dep_tarball_path) and os.path.getmtime(dep_tarball_path) > tarball_mtime:
@@ -661,7 +675,18 @@ def check_package_staleness(
     return None
 
 
-def build_package_impl(pkg_name: str, packages_dir: str, build_dir: str, output_dir: str, keep_all_logs: bool = False, keep_sandbox: bool = False, current_idx: int = 1, total_count: int = 1):
+def build_package_impl(
+    pkg_name: str,
+    packages_dir: str,
+    build_dir: str,
+    output_dir: str,
+    keep_all_logs: bool = False,
+    keep_sandbox: bool = False,
+    current_idx: int = 1,
+    total_count: int = 1,
+    rebuilt_packages: Optional[Set[str]] = None,
+    manifests: Optional[Dict[str, PackageManifest]] = None,
+):
     """Builds and packages a single package inside the container."""
     progress = f"[{current_idx}/{total_count}]"
     pkg_name_fmt = f"[{pkg_name}]"
@@ -687,6 +712,9 @@ def build_package_impl(pkg_name: str, packages_dir: str, build_dir: str, output_
         manifest=manifest,
         packages_dir=packages_dir,
         output_dir=output_dir,
+        pkg_name=pkg_name,
+        rebuilt_packages=rebuilt_packages,
+        manifests=manifests,
     )
 
     if os.path.isfile(tarball_path) and stale_reason is None:
@@ -813,6 +841,8 @@ def build_package_impl(pkg_name: str, packages_dir: str, build_dir: str, output_
 
     if not keep_sandbox:
         shutil.rmtree(ws)
+    if rebuilt_packages is not None:
+        rebuilt_packages.add(pkg_name)
     print(f"{prefix}Compiling... done")
     return True
 
@@ -910,16 +940,21 @@ def build_cmd(ctx, pkg, group, with_deps, keep_all_logs, keep_sandbox):
                 print(f"Resolving build order for package: {pkg} and its dependencies...")
                 ordered_packages = resolve_package_dependencies(pkg, cfg.packages_dir)
                 print(f"Found {len(ordered_packages)} packages to build: {ordered_packages}")
+                manifests = load_all_manifests(cfg.packages_dir)
+                rebuilt_packages: Set[str] = set()
                 total = len(ordered_packages)
                 for idx, p in enumerate(ordered_packages, 1):
                     build_package_impl(p, cfg.packages_dir, cfg.build_dir, cfg.output_dir,
                                        keep_all_logs=keep_all_logs, keep_sandbox=keep_sandbox,
-                                       current_idx=idx, total_count=total)
+                                       current_idx=idx, total_count=total,
+                                       rebuilt_packages=rebuilt_packages, manifests=manifests)
                 print(f"\nBuild Complete for: {pkg} and dependencies ✓")
             else:
+                manifests = load_all_manifests(cfg.packages_dir)
                 build_package_impl(pkg, cfg.packages_dir, cfg.build_dir, cfg.output_dir,
                                    keep_all_logs=keep_all_logs, keep_sandbox=keep_sandbox,
-                                   current_idx=1, total_count=1)
+                                   current_idx=1, total_count=1,
+                                   manifests=manifests)
         except Exception as e:
             click.secho(f"Build Failed: {e}", err=True, fg="red")
             sys.exit(1)
@@ -928,11 +963,14 @@ def build_cmd(ctx, pkg, group, with_deps, keep_all_logs, keep_sandbox):
             print(f"Resolving build order for group: {group}...")
             ordered_packages = resolve_dependencies({group}, cfg.packages_dir)
             print(f"Found {len(ordered_packages)} packages in group: {ordered_packages}")
+            manifests = load_all_manifests(cfg.packages_dir)
+            rebuilt_packages: Set[str] = set()
             total = len(ordered_packages)
             for idx, p in enumerate(ordered_packages, 1):
                 build_package_impl(p, cfg.packages_dir, cfg.build_dir, cfg.output_dir,
                                    keep_all_logs=keep_all_logs, keep_sandbox=keep_sandbox,
-                                   current_idx=idx, total_count=total)
+                                   current_idx=idx, total_count=total,
+                                   rebuilt_packages=rebuilt_packages, manifests=manifests)
             print(f"\nGroup Build Complete for: {group} ✓")
         except Exception as e:
             click.secho(f"Group Build Failed: {e}", err=True, fg="red")
