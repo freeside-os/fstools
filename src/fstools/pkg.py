@@ -194,6 +194,37 @@ def collect_deps(name: str, manifests: Dict[str, PackageManifest], visited: Set[
         collect_deps(dep, manifests, visited)
 
 
+def _toposort_packages(subset: Set[str], manifests: Dict[str, PackageManifest]) -> List[str]:
+    """Topologically sorts a subset of packages based on their runtime and build dependencies."""
+    in_degree = {name: 0 for name in subset}
+    adj = {name: [] for name in subset}
+
+    for name in subset:
+        data = manifests[name]
+        runtime_deps = data.package.dependencies
+        build_deps = data.build.dependencies
+        for dep in set(runtime_deps + build_deps):
+            if dep in subset:
+                adj[dep].append(name)
+                in_degree[name] += 1
+
+    from collections import deque
+    queue = deque(sorted(n for n in subset if in_degree[n] == 0))
+    ordered = []
+    while queue:
+        node = queue.popleft()
+        ordered.append(node)
+        for neighbour in sorted(adj[node]):
+            in_degree[neighbour] -= 1
+            if in_degree[neighbour] == 0:
+                queue.append(neighbour)
+
+    if len(ordered) != len(subset):
+        raise Exception("Dependency cycle detected among packages")
+
+    return ordered
+
+
 def resolve_dependencies(target_groups: Set[str], packages_dir: str) -> List[str]:
     """Returns a topologically sorted list of packages belonging to targeted groups."""
     manifests = load_all_manifests(packages_dir)
@@ -207,33 +238,35 @@ def resolve_dependencies(target_groups: Set[str], packages_dir: str) -> List[str
     for name in target_pkgs:
         collect_deps(name, manifests, all_needed)
 
-    in_degree = {name: 0 for name in all_needed}
-    adj = {name: [] for name in all_needed}
+    return _toposort_packages(all_needed, manifests)
 
-    for name in all_needed:
-        data = manifests[name]
-        runtime_deps = data.package.dependencies
-        build_deps = data.build.dependencies
-        for dep in set(runtime_deps + build_deps):
-            if dep in all_needed:
-                adj[dep].append(name)
-                in_degree[name] += 1
+
+def resolve_reverse_dependencies(pkg_name: str, packages_dir: str) -> List[str]:
+    """Returns a topologically sorted list of all packages that depend on pkg_name (direct and transitive)."""
+    manifests = load_all_manifests(packages_dir)
+
+    if pkg_name not in manifests:
+        raise Exception(f"Package {pkg_name} not found in manifests")
+
+    reverse_adj: Dict[str, Set[str]] = {name: set() for name in manifests}
+    for name, data in manifests.items():
+        for dep in set(data.package.dependencies + data.build.dependencies):
+            if dep in reverse_adj and dep != name:
+                reverse_adj[dep].add(name)
 
     from collections import deque
-    queue = deque(sorted(n for n in all_needed if in_degree[n] == 0))
-    ordered = []
+    dependents: Set[str] = set()
+    queue = deque([pkg_name])
+    visited = {pkg_name}
     while queue:
-        node = queue.popleft()
-        ordered.append(node)
-        for neighbour in sorted(adj[node]):
-            in_degree[neighbour] -= 1
-            if in_degree[neighbour] == 0:
-                queue.append(neighbour)
+        curr = queue.popleft()
+        for rdep in reverse_adj[curr]:
+            if rdep not in visited:
+                visited.add(rdep)
+                dependents.add(rdep)
+                queue.append(rdep)
 
-    if len(ordered) != len(all_needed):
-        raise Exception("Dependency cycle detected among packages")
-
-    return ordered
+    return _toposort_packages(dependents, manifests)
 
 
 def resolve_package_dependencies(pkg_name: str, packages_dir: str) -> List[str]:
@@ -859,9 +892,10 @@ def pkg_group():
 @pkg_group.command(name="resolve")
 @click.option("--pkg", help="Resolve dependencies for a single package")
 @click.option("--group", help="Resolve dependencies for a package group")
+@click.option("--dependents", help="Resolve all packages that depend on a given package")
 @click.argument("groups", nargs=-1)
 @click.pass_context
-def resolve_cmd(ctx, pkg, group, groups):
+def resolve_cmd(ctx, pkg, group, dependents, groups):
     """Resolve topologically sorted package order."""
     cfg = ctx.obj["CONFIG"]
     try:
@@ -869,10 +903,12 @@ def resolve_cmd(ctx, pkg, group, groups):
             ordered = resolve_package_dependencies(pkg, cfg.packages_dir)
         elif group:
             ordered = resolve_group_dependencies(group, cfg.packages_dir)
+        elif dependents:
+            ordered = resolve_reverse_dependencies(dependents, cfg.packages_dir)
         elif groups:
             ordered = resolve_dependencies(set(groups), cfg.packages_dir)
         else:
-            raise click.UsageError("Specify either --pkg <pkg_name>, --group <group_name>, or positional group names")
+            raise click.UsageError("Specify --pkg <pkg_name>, --group <group_name>, --dependents <pkg_name>, or positional group names")
         for p in ordered:
             click.echo(p)
     except Exception as e:
@@ -915,46 +951,77 @@ def convert_cmd(pkgname):
         sys.exit(1)
 
 
+def _build_ordered_packages(
+    ordered_packages: List[str],
+    cfg: FstoolsConfig,
+    keep_all_logs: bool,
+    keep_sandbox: bool,
+) -> None:
+    """Build a topologically ordered list of packages, tracking rebuilt packages for staleness checks."""
+    manifests = load_all_manifests(cfg.packages_dir)
+    rebuilt_packages: Set[str] = set()
+    total = len(ordered_packages)
+    for idx, p in enumerate(ordered_packages, 1):
+        build_package_impl(
+            p,
+            cfg.packages_dir,
+            cfg.build_dir,
+            cfg.output_dir,
+            keep_all_logs=keep_all_logs,
+            keep_sandbox=keep_sandbox,
+            current_idx=idx,
+            total_count=total,
+            rebuilt_packages=rebuilt_packages,
+            manifests=manifests,
+        )
+
+
 @pkg_group.command(name="build")
 @click.option("--pkg", help="Build a single package")
 @click.option("--group", help="Build a package group")
+@click.option("--dependents", help="Build all packages that depend on a given package")
 @click.option("--with-deps", is_flag=True, help="Build package dependencies too")
 @click.option("--keep-all-logs", is_flag=True, help="Keep build log files even on success")
 @click.option("--keep-sandbox", is_flag=True, help="Keep the build sandbox and workspace directories")
 @click.pass_context
-def build_cmd(ctx, pkg, group, with_deps, keep_all_logs, keep_sandbox):
+def build_cmd(ctx, pkg, group, dependents, with_deps, keep_all_logs, keep_sandbox):
     """Build package(s) as root, it should run inside the container sandbox."""
     if os.getuid() != 0:
         click.secho("Error: build command must be run with root/sudo privileges.", err=True, fg="red")
         sys.exit(1)
 
-    if group and with_deps:
+    selected = sum(bool(x) for x in (pkg, group, dependents))
+    if selected > 1:
+        click.secho("Error: Specify only one of --pkg, --group, or --dependents", err=True, fg="red")
+        sys.exit(1)
+
+    if (group or dependents) and with_deps:
         click.secho("Error: --with-deps is only supported with --pkg", err=True, fg="red")
         sys.exit(1)
 
     cfg = ctx.obj["CONFIG"]
-    
+
     if pkg:
         try:
             if with_deps:
                 print(f"Resolving build order for package: {pkg} and its dependencies...")
                 ordered_packages = resolve_package_dependencies(pkg, cfg.packages_dir)
                 print(f"Found {len(ordered_packages)} packages to build: {ordered_packages}")
-                manifests = load_all_manifests(cfg.packages_dir)
-                rebuilt_packages: Set[str] = set()
-                total = len(ordered_packages)
-                for idx, p in enumerate(ordered_packages, 1):
-                    build_package_impl(p, cfg.packages_dir, cfg.build_dir, cfg.output_dir,
-                                       keep_all_logs=keep_all_logs, keep_sandbox=keep_sandbox,
-                                       current_idx=idx, total_count=total,
-                                       rebuilt_packages=rebuilt_packages, manifests=manifests)
+                _build_ordered_packages(ordered_packages, cfg, keep_all_logs, keep_sandbox)
                 print(f"\nBuild Complete for: {pkg} and dependencies ✓")
             else:
                 manifests = load_all_manifests(cfg.packages_dir)
-                build_package_impl(pkg, cfg.packages_dir, cfg.build_dir, cfg.output_dir,
-                                   keep_all_logs=keep_all_logs, keep_sandbox=keep_sandbox,
-                                   current_idx=1, total_count=1,
-                                   manifests=manifests)
+                build_package_impl(
+                    pkg,
+                    cfg.packages_dir,
+                    cfg.build_dir,
+                    cfg.output_dir,
+                    keep_all_logs=keep_all_logs,
+                    keep_sandbox=keep_sandbox,
+                    current_idx=1,
+                    total_count=1,
+                    manifests=manifests,
+                )
         except Exception as e:
             click.secho(f"Build Failed: {e}", err=True, fg="red")
             sys.exit(1)
@@ -963,20 +1030,26 @@ def build_cmd(ctx, pkg, group, with_deps, keep_all_logs, keep_sandbox):
             print(f"Resolving build order for group: {group}...")
             ordered_packages = resolve_dependencies({group}, cfg.packages_dir)
             print(f"Found {len(ordered_packages)} packages in group: {ordered_packages}")
-            manifests = load_all_manifests(cfg.packages_dir)
-            rebuilt_packages: Set[str] = set()
-            total = len(ordered_packages)
-            for idx, p in enumerate(ordered_packages, 1):
-                build_package_impl(p, cfg.packages_dir, cfg.build_dir, cfg.output_dir,
-                                   keep_all_logs=keep_all_logs, keep_sandbox=keep_sandbox,
-                                   current_idx=idx, total_count=total,
-                                   rebuilt_packages=rebuilt_packages, manifests=manifests)
+            _build_ordered_packages(ordered_packages, cfg, keep_all_logs, keep_sandbox)
             print(f"\nGroup Build Complete for: {group} ✓")
         except Exception as e:
             click.secho(f"Group Build Failed: {e}", err=True, fg="red")
             sys.exit(1)
+    elif dependents:
+        try:
+            print(f"Resolving reverse dependencies for package: {dependents}...")
+            ordered_packages = resolve_reverse_dependencies(dependents, cfg.packages_dir)
+            if not ordered_packages:
+                print(f"No packages depend on '{dependents}'.")
+                return
+            print(f"Found {len(ordered_packages)} dependent package(s) to build: {ordered_packages}")
+            _build_ordered_packages(ordered_packages, cfg, keep_all_logs, keep_sandbox)
+            print(f"\nDependents Build Complete for: {dependents} ✓")
+        except Exception as e:
+            click.secho(f"Dependents Build Failed: {e}", err=True, fg="red")
+            sys.exit(1)
     else:
-        click.secho("Error: Specify either --pkg <pkg_name> or --group <group_name>", err=True, fg="red")
+        click.secho("Error: Specify --pkg <pkg_name>, --group <group_name>, or --dependents <pkg_name>", err=True, fg="red")
         sys.exit(1)
 
 
