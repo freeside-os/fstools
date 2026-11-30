@@ -164,7 +164,7 @@ def extract_early_boot_payload(archive_path: Path, dest_dir: str):
         for member in tar.getmembers():
             if any(p in member.name for p in PAYLOAD_EXCLUDE_FILTERS):
                 continue
-            tar.extract(member, path=dest_dir)
+            tar.extract(member, path=dest_dir, filter="fully_trusted")
 
 
 def create_freeside_vfs_skeleton(staging_dir: str):

@@ -21,6 +21,16 @@ def sandbox_group():
     pass
 
 
+def extract_sandbox_package(tarball: Path | str, sandbox_dir: str) -> None:
+    """Extract a trusted OS package tarball into sandbox_dir, skipping meta/."""
+    with tarfile.open(tarball, "r:gz") as tar:
+        for member in tar.getmembers():
+            # Skip package metadata — not part of the runtime rootfs
+            if member.name == "meta" or member.name.startswith("meta/"):
+                continue
+            tar.extract(member, path=sandbox_dir, filter="fully_trusted")
+
+
 @sandbox_group.command(name="build")
 @click.option("--output", default=None, help="Output path for sandbox tarball (default: <build_dir>/sandbox-root.tgz)")
 @click.pass_context
@@ -76,12 +86,7 @@ def build_sandbox_cmd(ctx, output):
     click.echo("=== Extracting packages into sandbox ===")
     for pkg, tarball in tarballs:
         click.echo(f"  [{pkg}] {tarball.name}")
-        with tarfile.open(tarball, "r:gz") as tar:
-            for member in tar.getmembers():
-                # Skip package metadata — not part of the runtime rootfs
-                if member.name == "meta" or member.name.startswith("meta/"):
-                    continue
-                tar.extract(member, path=sandbox_dir)
+        extract_sandbox_package(tarball, sandbox_dir)
 
     # ── Step 3b: Create UsrMerge compatibility symlinks ────────────────────
     # Without these, dynamically linked binaries fail because the musl dynamic
