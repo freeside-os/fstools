@@ -59,10 +59,17 @@ class PackageInfo:
     group: Optional[str] = None
 
 @dataclass
+class SecurityInfo:
+    cpe: Optional[str] = None
+    purl: Optional[str] = None
+    ignore_cves: List[str] = field(default_factory=list)
+
+@dataclass
 class PackageManifest:
     package: PackageInfo
     sources: List[SourceInfo] = field(default_factory=list)
     build: BuildInfo = field(default_factory=BuildInfo)
+    security: SecurityInfo = field(default_factory=SecurityInfo)
 
 # ==============================================================================
 # Helper Functions
@@ -104,8 +111,20 @@ def load_manifest(manifest_path: str) -> PackageManifest:
         dependencies=build_data.get("dependencies", []),
         environment={k: str(v) for k, v in env_block.items()}
     )
+
+    sec_data = data.get("security", {})
+    if not isinstance(sec_data, dict):
+        sec_data = {}
+    raw_ignore = sec_data.get("ignore_cves", [])
+    security = SecurityInfo(
+        cpe=str(sec_data["cpe"]).strip() if sec_data.get("cpe") else None,
+        purl=str(sec_data["purl"]).strip() if sec_data.get("purl") else None,
+        ignore_cves=[str(c).strip() for c in raw_ignore if str(c).strip()]
+        if isinstance(raw_ignore, list)
+        else [],
+    )
     
-    return PackageManifest(package=package, sources=sources, build=build)
+    return PackageManifest(package=package, sources=sources, build=build, security=security)
 
 
 def load_all_manifests(packages_dir: str) -> Dict[str, PackageManifest]:
@@ -1573,3 +1592,138 @@ def check_updates_cmd(ctx, pkgname: Optional[str], group: Optional[str], all_pkg
             click.echo(f"- {pkg:<22} {cur} (local-only)")
         else:
             click.echo(f"? {pkg:<22} {cur} (unknown: {r['note']})  [{url}]")
+
+
+_SBOM_GITHUB_RE = re.compile(r"^https?://(?:www\.)?github\.com/([^/]+)/([^/]+?)(?:\.git|/.*)?$", re.IGNORECASE)
+_SBOM_PYPI_RE = re.compile(r"^https?://files\.pythonhosted\.org/packages/.+/([^/]+?)-[^/-]+\.(?:tar\.gz|zip|whl)$", re.IGNORECASE)
+
+
+def _infer_purl(name: str, manifest: PackageManifest) -> str:
+    if manifest.security.purl:
+        base = manifest.security.purl
+        if "@" in base:
+            return base
+        return f"{base}@{manifest.package.version}"
+    for src in manifest.sources:
+        url = (src.url or "").strip()
+        if not url:
+            continue
+        m_pypi = _SBOM_PYPI_RE.match(url)
+        if m_pypi:
+            return f"pkg:pypi/{m_pypi.group(1)}@{manifest.package.version}"
+        m_gh = _SBOM_GITHUB_RE.match(url)
+        if m_gh:
+            return f"pkg:github/{m_gh.group(1)}/{m_gh.group(2)}@{manifest.package.version}"
+    return f"pkg:generic/{name}@{manifest.package.version}"
+
+
+def _resolve_cpe(manifest: PackageManifest) -> Optional[str]:
+    cpe = manifest.security.cpe
+    if not cpe:
+        return None
+    parts = cpe.split(":")
+    # cpe:2.3:a:vendor:product:version:...
+    if len(parts) >= 6 and parts[0] == "cpe" and parts[1] == "2.3" and parts[5] in {"*", "-"}:
+        parts[5] = manifest.package.version
+        return ":".join(parts)
+    return cpe
+
+
+def generate_sbom(
+    manifests: Dict[str, PackageManifest],
+    targets: Optional[List[str]] = None,
+) -> Dict[str, object]:
+    """Generate a CycloneDX 1.5 JSON SBOM from Freeside package manifests."""
+    from datetime import timezone
+
+    selected = sorted(targets) if targets is not None else sorted(manifests.keys())
+    components: List[Dict[str, object]] = []
+    dependencies: List[Dict[str, object]] = []
+
+    for name in selected:
+        m = manifests.get(name)
+        if m is None:
+            continue
+        pkg = m.package
+        purl = _infer_purl(name, m)
+        comp: Dict[str, object] = {
+            "type": "library",
+            "bom-ref": name,
+            "name": pkg.name or name,
+            "version": pkg.version,
+            "purl": purl,
+        }
+        if pkg.description:
+            comp["description"] = pkg.description
+        cpe = _resolve_cpe(m)
+        if cpe:
+            comp["cpe"] = cpe
+
+        props: List[Dict[str, str]] = []
+        if pkg.group:
+            props.append({"name": "freeside:group", "value": pkg.group})
+        if m.security.ignore_cves:
+            props.append({"name": "freeside:ignore_cves", "value": ",".join(m.security.ignore_cves)})
+        if props:
+            comp["properties"] = props
+
+        components.append(comp)
+        dependencies.append(
+            {
+                "ref": name,
+                "dependsOn": [dep for dep in pkg.dependencies if dep in manifests],
+            }
+        )
+
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.5",
+        "version": 1,
+        "metadata": {
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "component": {
+                "type": "operating-system",
+                "bom-ref": "freeside-os",
+                "name": "freeside-os",
+            },
+        },
+        "components": components,
+        "dependencies": dependencies,
+    }
+
+
+@pkg_group.command(name="sbom")
+@click.argument("pkgname", required=False)
+@click.option("--group", default=None, help="Include only packages in a specific group (e.g. base).")
+@click.option("--output", "output_path", default=None, type=click.Path(dir_okay=False), help="Write CycloneDX JSON to file instead of stdout.")
+@click.pass_context
+def sbom_cmd(ctx, pkgname: Optional[str], group: Optional[str], output_path: Optional[str]):
+    """Generate a CycloneDX 1.5 JSON SBOM from package manifests (for Trivy/Grype)."""
+    cfg = ctx.obj["CONFIG"]
+    manifests = load_all_manifests_safe(cfg.packages_dir)
+
+    if pkgname:
+        if pkgname not in manifests:
+            click.secho(f"Package '{pkgname}' not found.", err=True, fg="red")
+            sys.exit(1)
+        targets = [pkgname]
+    elif group:
+        targets = sorted(name for name, m in manifests.items() if m.package.group == group)
+    else:
+        targets = sorted(manifests.keys())
+
+    if not targets:
+        click.secho("No matching packages found for SBOM.", err=True, fg="red")
+        sys.exit(1)
+
+    sbom = generate_sbom(manifests, targets=targets)
+    payload = json.dumps(sbom, indent=2)
+    if output_path:
+        out_dir = os.path.dirname(os.path.abspath(output_path))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write(payload + "\n")
+        click.echo(f"Wrote CycloneDX SBOM ({len(sbom['components'])} components) to {output_path}")
+    else:
+        click.echo(payload)
