@@ -620,6 +620,47 @@ def fetch_source_url(url: str, dest_dir: str, checksum_algo: Optional[str] = Non
         print(f"{prefix}  Checksum OK: {filename}")
 
 
+def check_package_staleness(
+    tarball_path: str,
+    pkg_dir: str,
+    manifest: PackageManifest,
+    packages_dir: str,
+    output_dir: str,
+) -> Optional[str]:
+    """Returns a human-readable reason if an existing tarball is stale, or None if up-to-date."""
+    if not os.path.isfile(tarball_path):
+        return None
+
+    tarball_mtime = os.path.getmtime(tarball_path)
+
+    manifest_path = os.path.join(pkg_dir, "package.manifest")
+    if os.path.isfile(manifest_path) and os.path.getmtime(manifest_path) > tarball_mtime:
+        return "package.manifest modified"
+
+    justfile_path = os.path.join(pkg_dir, "package.justfile")
+    if os.path.isfile(justfile_path) and os.path.getmtime(justfile_path) > tarball_mtime:
+        return "package.justfile modified"
+
+    for source in manifest.sources:
+        if source.file:
+            src_file_path = os.path.join(pkg_dir, source.file)
+            if os.path.exists(src_file_path) and os.path.getmtime(src_file_path) > tarball_mtime:
+                return f"local source '{source.file}' modified"
+
+    all_deps = list(dict.fromkeys(list(manifest.package.dependencies) + list(manifest.build.dependencies)))
+    for dep in all_deps:
+        dep_manifest_path = os.path.join(packages_dir, dep, "package.manifest")
+        if not os.path.isfile(dep_manifest_path):
+            continue
+        dep_manifest = load_manifest(dep_manifest_path)
+        dep_tarball_name = f"{dep}-{dep_manifest.package.version}-1.tar.gz"
+        dep_tarball_path = os.path.join(output_dir, dep_tarball_name)
+        if os.path.isfile(dep_tarball_path) and os.path.getmtime(dep_tarball_path) > tarball_mtime:
+            return f"dependency '{dep}' ({dep_tarball_name}) updated"
+
+    return None
+
+
 def build_package_impl(pkg_name: str, packages_dir: str, build_dir: str, output_dir: str, keep_all_logs: bool = False, keep_sandbox: bool = False, current_idx: int = 1, total_count: int = 1):
     """Builds and packages a single package inside the container."""
     progress = f"[{current_idx}/{total_count}]"
@@ -640,27 +681,21 @@ def build_package_impl(pkg_name: str, packages_dir: str, build_dir: str, output_
     tarball_name = f"{pkg_name}-{pkg_version}-1.tar.gz"
     tarball_path = os.path.join(output_dir, tarball_name)
     
-    is_stale = False
-    if os.path.isfile(tarball_path):
-        tarball_mtime = os.path.getmtime(tarball_path)
-        manifest_mtime = os.path.getmtime(manifest_path)
-        if manifest_mtime > tarball_mtime:
-            is_stale = True
-        else:
-            for source in manifest.sources:
-                if source.file:
-                    src_file_path = os.path.join(pkg_dir, source.file)
-                    if os.path.exists(src_file_path) and os.path.getmtime(src_file_path) > tarball_mtime:
-                        is_stale = True
-                        break
+    stale_reason = check_package_staleness(
+        tarball_path=tarball_path,
+        pkg_dir=pkg_dir,
+        manifest=manifest,
+        packages_dir=packages_dir,
+        output_dir=output_dir,
+    )
 
-    if os.path.isfile(tarball_path) and not is_stale:
+    if os.path.isfile(tarball_path) and stale_reason is None:
         print(f"{prefix}Compiling... skipped")
         install_package(tarball_path, prefix)
         return True
 
-    if is_stale:
-        print(f"{prefix}Manifest or sources modified, recompiling...")
+    if stale_reason is not None:
+        print(f"{prefix}Stale ({stale_reason}), recompiling...")
         if os.path.lexists(tarball_path):
             os.unlink(tarball_path)
 
