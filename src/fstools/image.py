@@ -575,11 +575,11 @@ def provision_etc(staging_dir: str):
 
     print(f"[+] Provisioned {copied} items into /etc")
 
-    # Mask etc.mount
-    print("[*] Masking etc.mount (incompatible with live volatile overlay)...")
+    # Mask subvolume mounts and firstboot incompatible with live volatile overlay
+    print("[*] Masking etc.mount, var.mount, home.mount, and systemd-firstboot.service (incompatible with live volatile overlay)...")
     mask_dir = os.path.join(target_etc, "systemd/system")
     os.makedirs(mask_dir, exist_ok=True)
-    for unit in ["etc.mount", "systemd-firstboot.service"]:
+    for unit in ["etc.mount", "var.mount", "home.mount", "systemd-firstboot.service"]:
         unit_path = os.path.join(mask_dir, unit)
         if not os.path.exists(unit_path):
             os.symlink("/dev/null", unit_path)
