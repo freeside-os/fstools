@@ -7,8 +7,17 @@ from pathlib import Path
 
 import click
 
-from fstools.initrd import find_package_archive
-from fstools.pkg import resolve_dependencies
+from fstools.build_meta import (
+    get_current_tarball_sha256,
+    load_packages_info,
+    record_sandbox_build,
+)
+from fstools.image import find_package_tarball
+from fstools.pkg import (
+    check_package_staleness,
+    load_all_manifests,
+    resolve_dependencies,
+)
 
 
 # ==============================================================================
@@ -33,8 +42,9 @@ def extract_sandbox_package(tarball: Path | str, sandbox_dir: str) -> None:
 
 @sandbox_group.command(name="build")
 @click.option("--output", default=None, help="Output path for sandbox tarball (default: <build_dir>/sandbox-root.tgz)")
+@click.option("--allow-stale", is_flag=True, help="Allow assembling sandbox even if input packages are stale")
 @click.pass_context
-def build_sandbox_cmd(ctx, output):
+def build_sandbox_cmd(ctx, output, allow_stale):
     """Assemble compiler sandbox from pre-built base + builder package tarballs.
 
     Resolves all packages in the 'base' and 'builder' groups, validates that
@@ -65,16 +75,46 @@ def build_sandbox_cmd(ctx, output):
     missing = []
     tarballs = []
     for pkg in packages:
-        tarball = find_package_archive(cfg.output_dir, pkg)
+        tarball = find_package_tarball(cfg.packages_dir, cfg.output_dir, pkg)
         if not tarball:
             missing.append(pkg)
         else:
-            tarballs.append((pkg, tarball))
+            tarballs.append((pkg, Path(tarball)))
 
     if missing:
         click.secho(f"Missing pre-built tarballs for: {', '.join(missing)}", fg="red", err=True)
         click.echo("Run 'just pkg::build-group base' and 'just pkg::build-group builder' first.", err=True)
         sys.exit(1)
+
+    manifests = load_all_manifests(cfg.packages_dir)
+    packages_info = load_packages_info(cfg.build_dir)
+    stale = []
+    for pkg, tarball in tarballs:
+        manifest = manifests.get(pkg)
+        if manifest is None:
+            continue
+        reason = check_package_staleness(
+            tarball_path=str(tarball),
+            pkg_dir=os.path.join(cfg.packages_dir, pkg),
+            manifest=manifest,
+            packages_dir=cfg.packages_dir,
+            output_dir=cfg.output_dir,
+            pkg_name=pkg,
+            manifests=manifests,
+            build_dir=cfg.build_dir,
+            packages_info=packages_info,
+        )
+        if reason is not None:
+            stale.append((pkg, reason))
+
+    if stale:
+        if not allow_stale:
+            click.secho("Refusing to build sandbox with stale input packages:", fg="red", err=True)
+            for pkg, reason in stale:
+                click.secho(f"  - {pkg}: {reason}", fg="red", err=True)
+            click.echo("Rebuild stale packages first ('just pkg::build-group base' / 'just pkg::build-group builder') or pass --allow-stale.", err=True)
+            sys.exit(1)
+        click.secho(f"Warning: proceeding with {len(stale)} stale input package(s) (--allow-stale).", fg="yellow", err=True)
 
     # ── Step 3: Extract all tarballs into fresh staging directory ─────────
     sandbox_dir = os.path.join(cfg.build_dir, "sandbox")
@@ -115,6 +155,16 @@ def build_sandbox_cmd(ctx, output):
         check=True
     )
     shutil.rmtree(sandbox_dir)
+
+    package_hashes = {}
+    for pkg, _ in tarballs:
+        manifest = manifests.get(pkg)
+        if manifest is None:
+            continue
+        sha = get_current_tarball_sha256(pkg, manifest.package.version, cfg.output_dir, packages_info)
+        if sha is not None:
+            package_hashes[pkg] = sha
+    record_sandbox_build(cfg.build_dir, output_path, package_hashes)
 
     size_mb = os.path.getsize(output_path) / (1024 * 1024)
     click.echo("================================================================")

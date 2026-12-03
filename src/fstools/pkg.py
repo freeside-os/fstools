@@ -11,11 +11,19 @@ import textwrap
 import tomllib
 import ssl
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Set
+from typing import List, Dict, Optional, Set, Tuple
 from datetime import datetime
 import json
 import click
 from fstools.common import compute_sha256
+from fstools.build_meta import (
+    compute_recipe_sha256,
+    get_current_tarball_sha256,
+    get_valid_package_record,
+    init_packages_info,
+    load_packages_info,
+    record_package_build,
+)
 
 VALID_GROUPS = {
     "base", 
@@ -662,10 +670,60 @@ def check_package_staleness(
     pkg_name: Optional[str] = None,
     rebuilt_packages: Optional[Set[str]] = None,
     manifests: Optional[Dict[str, PackageManifest]] = None,
+    build_dir: Optional[str] = None,
+    packages_info: Optional[Dict[str, dict]] = None,
 ) -> Optional[str]:
     """Returns a human-readable reason if an existing tarball is stale, or None if up-to-date."""
     if not os.path.isfile(tarball_path):
         return None
+
+    target_pkg = pkg_name or manifest.package.name
+    effective_manifests = manifests
+    if effective_manifests is None:
+        effective_manifests = load_all_manifests_safe(packages_dir)
+    if target_pkg not in effective_manifests:
+        effective_manifests = {**effective_manifests, target_pkg: manifest}
+
+    transitive_deps: Set[str] = set()
+    collect_deps(target_pkg, effective_manifests, transitive_deps)
+    transitive_deps.discard(target_pkg)
+
+    if packages_info is None and build_dir is not None:
+        packages_info = load_packages_info(build_dir)
+
+    if packages_info is not None and target_pkg in packages_info:
+        rec = get_valid_package_record(
+            target_pkg, manifest.package.version, output_dir, packages_info
+        )
+        if rec is None:
+            if str(packages_info[target_pkg].get("version", "")) == str(manifest.package.version):
+                return "tarball modified out-of-band"
+        else:
+            if compute_recipe_sha256(pkg_dir, manifest) != rec.get("recipe_sha256"):
+                return "recipe modified"
+
+            for dep in sorted(transitive_deps):
+                if rebuilt_packages and dep in rebuilt_packages:
+                    return f"dependency '{dep}' rebuilt in current run"
+
+            rec_deps = rec.get("deps", {})
+            if not isinstance(rec_deps, dict):
+                rec_deps = {}
+            expected_deps = {d for d in transitive_deps if d in effective_manifests}
+            if set(rec_deps.keys()) != expected_deps:
+                return "dependency graph changed"
+
+            for dep in sorted(expected_deps):
+                dep_manifest = effective_manifests[dep]
+                cur_sha = get_current_tarball_sha256(
+                    dep, dep_manifest.package.version, output_dir, packages_info
+                )
+                if cur_sha is None:
+                    return f"dependency '{dep}' tarball missing"
+                if cur_sha != rec_deps.get(dep):
+                    return f"dependency '{dep}' changed"
+
+            return None
 
     tarball_mtime = os.path.getmtime(tarball_path)
 
@@ -682,17 +740,6 @@ def check_package_staleness(
             src_file_path = os.path.join(pkg_dir, source.file)
             if os.path.exists(src_file_path) and os.path.getmtime(src_file_path) > tarball_mtime:
                 return f"local source '{source.file}' modified"
-
-    target_pkg = pkg_name or manifest.package.name
-    effective_manifests = manifests
-    if effective_manifests is None:
-        effective_manifests = load_all_manifests_safe(packages_dir)
-    if target_pkg not in effective_manifests:
-        effective_manifests = {**effective_manifests, target_pkg: manifest}
-
-    transitive_deps: Set[str] = set()
-    collect_deps(target_pkg, effective_manifests, transitive_deps)
-    transitive_deps.discard(target_pkg)
 
     for dep in sorted(transitive_deps):
         if rebuilt_packages and dep in rebuilt_packages:
@@ -719,6 +766,7 @@ def build_package_impl(
     total_count: int = 1,
     rebuilt_packages: Optional[Set[str]] = None,
     manifests: Optional[Dict[str, PackageManifest]] = None,
+    packages_info: Optional[Dict[str, dict]] = None,
 ):
     """Builds and packages a single package inside the container."""
     progress = f"[{current_idx}/{total_count}]"
@@ -748,6 +796,8 @@ def build_package_impl(
         pkg_name=pkg_name,
         rebuilt_packages=rebuilt_packages,
         manifests=manifests,
+        build_dir=build_dir,
+        packages_info=packages_info,
     )
 
     if os.path.isfile(tarball_path) and stale_reason is None:
@@ -870,6 +920,25 @@ def build_package_impl(
     print(f"{prefix}Creating tarball: {tarball_name}")
     subprocess.run(["tar", "-czf", tarball_path, "-C", staging_dir, "."], check=True)
 
+    effective_manifests = manifests if manifests is not None else load_all_manifests_safe(packages_dir)
+    if pkg_name not in effective_manifests:
+        effective_manifests = {**effective_manifests, pkg_name: manifest}
+    transitive_deps: Set[str] = set()
+    collect_deps(pkg_name, effective_manifests, transitive_deps)
+    transitive_deps.discard(pkg_name)
+    record_package_build(
+        build_dir=build_dir,
+        pkg_name=pkg_name,
+        version=pkg_version,
+        tarball_path=tarball_path,
+        pkg_dir=pkg_dir,
+        manifest=manifest,
+        transitive_deps=transitive_deps,
+        output_dir=output_dir,
+        manifests=effective_manifests,
+        packages_info=packages_info,
+    )
+
     install_package(tarball_path, prefix)
 
     if not keep_sandbox:
@@ -889,13 +958,82 @@ def pkg_group():
     pass
 
 
+@pkg_group.command(name="init-meta")
+@click.option("--force", is_flag=True, help="Index all existing tarballs even if mtime-stale")
+@click.pass_context
+def init_meta_cmd(ctx, force):
+    """Populate build/meta/packages-info.toml from existing compiled tarballs."""
+    cfg = ctx.obj["CONFIG"]
+    try:
+        res = init_packages_info(cfg.packages_dir, cfg.build_dir, cfg.output_dir, force=force)
+        click.echo(
+            f"packages-info.toml updated: "
+            f"{len(res['indexed'])} indexed, "
+            f"{len(res['already_tracked'])} already tracked, "
+            f"{len(res['skipped_stale'])} skipped (mtime-stale), "
+            f"{len(res['missing'])} missing."
+        )
+        for pkg_name, reason in res["skipped_stale"]:
+            click.secho(f"  skipped (stale): {pkg_name} ({reason})", fg="yellow")
+    except Exception as e:
+        click.secho(f"Error: {e}", err=True, fg="red")
+        sys.exit(1)
+
+
+def resolve_stale_packages(
+    packages_dir: str,
+    build_dir: str,
+    output_dir: str,
+) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """Resolve all stale built packages, any built packages depending on them, and their sandbox deps."""
+    manifests = load_all_manifests(packages_dir)
+    packages_info = load_packages_info(build_dir)
+    ordered_all = _toposort_packages(set(manifests.keys()), manifests)
+
+    rebuilt_sim: Set[str] = set()
+    stale_targets: List[Tuple[str, str]] = []
+
+    for pkg_name in ordered_all:
+        manifest = manifests[pkg_name]
+        tarball_path = os.path.join(output_dir, f"{pkg_name}-{manifest.package.version}-1.tar.gz")
+        if not os.path.isfile(tarball_path):
+            continue
+
+        reason = check_package_staleness(
+            tarball_path=tarball_path,
+            pkg_dir=os.path.join(packages_dir, pkg_name),
+            manifest=manifest,
+            packages_dir=packages_dir,
+            output_dir=output_dir,
+            pkg_name=pkg_name,
+            rebuilt_packages=rebuilt_sim,
+            manifests=manifests,
+            build_dir=build_dir,
+            packages_info=packages_info,
+        )
+        if reason is not None:
+            stale_targets.append((pkg_name, reason))
+            rebuilt_sim.add(pkg_name)
+
+    if not stale_targets:
+        return [], []
+
+    all_needed: Set[str] = set()
+    for pkg_name, _ in stale_targets:
+        collect_deps(pkg_name, manifests, all_needed)
+
+    ordered_to_run = _toposort_packages(all_needed, manifests)
+    return ordered_to_run, stale_targets
+
+
 @pkg_group.command(name="resolve")
 @click.option("--pkg", help="Resolve dependencies for a single package")
 @click.option("--group", help="Resolve dependencies for a package group")
 @click.option("--dependents", help="Resolve all packages that depend on a given package")
+@click.option("--stale", is_flag=True, help="Resolve stale packages and their built dependents")
 @click.argument("groups", nargs=-1)
 @click.pass_context
-def resolve_cmd(ctx, pkg, group, dependents, groups):
+def resolve_cmd(ctx, pkg, group, dependents, stale, groups):
     """Resolve topologically sorted package order."""
     cfg = ctx.obj["CONFIG"]
     try:
@@ -905,10 +1043,12 @@ def resolve_cmd(ctx, pkg, group, dependents, groups):
             ordered = resolve_group_dependencies(group, cfg.packages_dir)
         elif dependents:
             ordered = resolve_reverse_dependencies(dependents, cfg.packages_dir)
+        elif stale:
+            ordered, _ = resolve_stale_packages(cfg.packages_dir, cfg.build_dir, cfg.output_dir)
         elif groups:
             ordered = resolve_dependencies(set(groups), cfg.packages_dir)
         else:
-            raise click.UsageError("Specify --pkg <pkg_name>, --group <group_name>, --dependents <pkg_name>, or positional group names")
+            raise click.UsageError("Specify --pkg <pkg_name>, --group <group_name>, --dependents <pkg_name>, --stale, or positional group names")
         for p in ordered:
             click.echo(p)
     except Exception as e:
@@ -959,6 +1099,7 @@ def _build_ordered_packages(
 ) -> None:
     """Build a topologically ordered list of packages, tracking rebuilt packages for staleness checks."""
     manifests = load_all_manifests(cfg.packages_dir)
+    packages_info = load_packages_info(cfg.build_dir)
     rebuilt_packages: Set[str] = set()
     total = len(ordered_packages)
     for idx, p in enumerate(ordered_packages, 1):
@@ -973,6 +1114,7 @@ def _build_ordered_packages(
             total_count=total,
             rebuilt_packages=rebuilt_packages,
             manifests=manifests,
+            packages_info=packages_info,
         )
 
 
@@ -980,22 +1122,23 @@ def _build_ordered_packages(
 @click.option("--pkg", help="Build a single package")
 @click.option("--group", help="Build a package group")
 @click.option("--dependents", help="Build all packages that depend on a given package")
+@click.option("--stale", is_flag=True, help="Rebuild all stale packages and their built dependents")
 @click.option("--with-deps", is_flag=True, help="Build package dependencies too")
 @click.option("--keep-all-logs", is_flag=True, help="Keep build log files even on success")
 @click.option("--keep-sandbox", is_flag=True, help="Keep the build sandbox and workspace directories")
 @click.pass_context
-def build_cmd(ctx, pkg, group, dependents, with_deps, keep_all_logs, keep_sandbox):
+def build_cmd(ctx, pkg, group, dependents, stale, with_deps, keep_all_logs, keep_sandbox):
     """Build package(s) as root, it should run inside the container sandbox."""
     if os.getuid() != 0:
         click.secho("Error: build command must be run with root/sudo privileges.", err=True, fg="red")
         sys.exit(1)
 
-    selected = sum(bool(x) for x in (pkg, group, dependents))
+    selected = sum(bool(x) for x in (pkg, group, dependents, stale))
     if selected > 1:
-        click.secho("Error: Specify only one of --pkg, --group, or --dependents", err=True, fg="red")
+        click.secho("Error: Specify only one of --pkg, --group, --dependents, or --stale", err=True, fg="red")
         sys.exit(1)
 
-    if (group or dependents) and with_deps:
+    if (group or dependents or stale) and with_deps:
         click.secho("Error: --with-deps is only supported with --pkg", err=True, fg="red")
         sys.exit(1)
 
@@ -1011,6 +1154,7 @@ def build_cmd(ctx, pkg, group, dependents, with_deps, keep_all_logs, keep_sandbo
                 print(f"\nBuild Complete for: {pkg} and dependencies ✓")
             else:
                 manifests = load_all_manifests(cfg.packages_dir)
+                packages_info = load_packages_info(cfg.build_dir)
                 build_package_impl(
                     pkg,
                     cfg.packages_dir,
@@ -1021,6 +1165,7 @@ def build_cmd(ctx, pkg, group, dependents, with_deps, keep_all_logs, keep_sandbo
                     current_idx=1,
                     total_count=1,
                     manifests=manifests,
+                    packages_info=packages_info,
                 )
         except Exception as e:
             click.secho(f"Build Failed: {e}", err=True, fg="red")
@@ -1048,8 +1193,26 @@ def build_cmd(ctx, pkg, group, dependents, with_deps, keep_all_logs, keep_sandbo
         except Exception as e:
             click.secho(f"Dependents Build Failed: {e}", err=True, fg="red")
             sys.exit(1)
+    elif stale:
+        try:
+            print("Resolving stale packages and their built dependents...")
+            ordered_packages, stale_targets = resolve_stale_packages(
+                cfg.packages_dir, cfg.build_dir, cfg.output_dir
+            )
+            if not stale_targets:
+                print("All built packages are up-to-date. Nothing to rebuild.")
+                return
+            print(f"Found {len(stale_targets)} stale package(s) to rebuild:")
+            for stale_pkg, reason in stale_targets:
+                print(f"  - {stale_pkg}: {reason}")
+            print(f"Sandbox build order ({len(ordered_packages)} package(s)): {ordered_packages}")
+            _build_ordered_packages(ordered_packages, cfg, keep_all_logs, keep_sandbox)
+            print("\nStale Packages Build Complete ✓")
+        except Exception as e:
+            click.secho(f"Stale Build Failed: {e}", err=True, fg="red")
+            sys.exit(1)
     else:
-        click.secho("Error: Specify --pkg <pkg_name>, --group <group_name>, or --dependents <pkg_name>", err=True, fg="red")
+        click.secho("Error: Specify --pkg <pkg_name>, --group <group_name>, --dependents <pkg_name>, or --stale", err=True, fg="red")
         sys.exit(1)
 
 

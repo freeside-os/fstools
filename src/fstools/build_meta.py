@@ -1,0 +1,650 @@
+"""Build metadata tracking and deterministic staleness detection.
+
+Manages `<build_dir>/meta/`:
+- `packages-info.toml`: per-package recipe hash, tarball hash/size, and transitive dep hashes
+- `sandbox-info.toml`: sandbox-root.tgz hash/size and included package hashes
+- `live-info.toml`: freeside-live.iso hash/size, groups, and included package hashes
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tomllib
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from fstools.common import compute_sha256
+
+_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def meta_dir(build_dir: str) -> str:
+    return os.path.join(build_dir, "meta")
+
+
+def packages_info_path(build_dir: str) -> str:
+    return os.path.join(meta_dir(build_dir), "packages-info.toml")
+
+
+def sandbox_info_path(build_dir: str) -> str:
+    return os.path.join(meta_dir(build_dir), "sandbox-info.toml")
+
+
+def live_info_path(build_dir: str) -> str:
+    return os.path.join(meta_dir(build_dir), "live-info.toml")
+
+
+def _format_key(key: str) -> str:
+    if _BARE_KEY_RE.match(key):
+        return key
+    return json.dumps(key)
+
+
+def _format_str(val: str) -> str:
+    return json.dumps(val)
+
+
+def _format_str_list(items: List[str]) -> str:
+    return "[" + ", ".join(_format_str(x) for x in items) + "]"
+
+
+def _apply_meta_permissions(path: str, parent: str) -> None:
+    """Ensure build/meta/ stays readable/writable across sudo/nspawn and host runs."""
+    try:
+        if os.geteuid() == 0:
+            sudo_uid = os.environ.get("SUDO_UID")
+            sudo_gid = os.environ.get("SUDO_GID")
+            if sudo_uid is not None and sudo_gid is not None:
+                uid, gid = int(sudo_uid), int(sudo_gid)
+                os.chown(parent, uid, gid)
+                os.chown(path, uid, gid)
+            else:
+                os.chmod(parent, 0o777)
+                os.chmod(path, 0o666)
+    except OSError:
+        pass
+
+
+def _atomic_write_text(path: str, content: str) -> None:
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        _apply_meta_permissions(path, parent)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def load_toml_safe(path: str) -> Dict[str, Any]:
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _hash_file_into(h: "hashlib._Hash", relpath: str, full_path: str) -> None:
+    if not os.path.exists(full_path):
+        h.update(relpath.encode("utf-8") + b"\0MISSING\0")
+        return
+    if os.path.isdir(full_path):
+        h.update(relpath.encode("utf-8") + b"\0DIR\0")
+        for root, dirs, files in os.walk(full_path):
+            dirs.sort()
+            for fname in sorted(files):
+                fpath = os.path.join(root, fname)
+                sub_rel = os.path.relpath(fpath, full_path)
+                _hash_file_into(h, f"{relpath}/{sub_rel}", fpath)
+        return
+    size = os.path.getsize(full_path)
+    h.update(relpath.encode("utf-8") + b"\0" + str(size).encode("utf-8") + b"\0")
+    with open(full_path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+
+
+def compute_recipe_sha256(pkg_dir: str, manifest: Any) -> str:
+    """Compute a deterministic SHA256 over package.manifest, package.justfile, and local source files."""
+    h = hashlib.sha256()
+
+    for fixed in ("package.manifest", "package.justfile"):
+        fpath = os.path.join(pkg_dir, fixed)
+        if os.path.exists(fpath):
+            _hash_file_into(h, fixed, fpath)
+
+    local_files = sorted({s.file for s in getattr(manifest, "sources", []) if getattr(s, "file", None)})
+    for rel in local_files:
+        _hash_file_into(h, rel, os.path.join(pkg_dir, rel))
+
+    return h.hexdigest()
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ==============================================================================
+# packages-info.toml
+# ==============================================================================
+
+def load_packages_info(build_dir: str) -> Dict[str, Dict[str, Any]]:
+    data = load_toml_safe(packages_info_path(build_dir))
+    pkgs = data.get("packages", {})
+    return pkgs if isinstance(pkgs, dict) else {}
+
+
+def _serialize_packages_info(packages: Dict[str, Dict[str, Any]]) -> str:
+    lines: List[str] = ["# Auto-generated by fstools. Do not edit manually."]
+    for pkg_name in sorted(packages.keys()):
+        rec = packages[pkg_name]
+        k = _format_key(pkg_name)
+        lines.append("")
+        lines.append(f"[packages.{k}]")
+        lines.append(f"version = {_format_str(str(rec.get('version', '')))}")
+        lines.append(f"tarball = {_format_str(str(rec.get('tarball', '')))}")
+        lines.append(f"tarball_size = {int(rec.get('tarball_size', 0))}")
+        lines.append(f"tarball_sha256 = {_format_str(str(rec.get('tarball_sha256', '')))}")
+        lines.append(f"recipe_sha256 = {_format_str(str(rec.get('recipe_sha256', '')))}")
+        lines.append(f"built_at = {_format_str(str(rec.get('built_at', '')))}")
+        deps = rec.get("deps", {})
+        if isinstance(deps, dict) and deps:
+            lines.append("")
+            lines.append(f"[packages.{k}.deps]")
+            for dep_name in sorted(deps.keys()):
+                lines.append(f"{_format_key(dep_name)} = {_format_str(str(deps[dep_name]))}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def save_packages_info(build_dir: str, packages: Dict[str, Dict[str, Any]]) -> None:
+    _atomic_write_text(packages_info_path(build_dir), _serialize_packages_info(packages))
+
+
+def get_valid_package_record(
+    pkg_name: str,
+    expected_version: str,
+    output_dir: str,
+    packages_info: Dict[str, Dict[str, Any]],
+    verify_hash: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Return the package record if it matches the expected version and on-disk tarball."""
+    rec = packages_info.get(pkg_name)
+    if not isinstance(rec, dict):
+        return None
+    if str(rec.get("version", "")) != str(expected_version):
+        return None
+    tarball_name = rec.get("tarball")
+    if not tarball_name:
+        return None
+    tarball_path = os.path.join(output_dir, tarball_name)
+    if not os.path.isfile(tarball_path):
+        return None
+    try:
+        if os.path.getsize(tarball_path) != int(rec.get("tarball_size", -1)):
+            return None
+    except (OSError, ValueError, TypeError):
+        return None
+    if verify_hash:
+        if compute_sha256(tarball_path) != rec.get("tarball_sha256"):
+            return None
+    return rec
+
+
+def get_current_tarball_sha256(
+    pkg_name: str,
+    version: str,
+    output_dir: str,
+    packages_info: Dict[str, Dict[str, Any]],
+) -> Optional[str]:
+    """Return the tarball SHA256 from valid metadata or by hashing the tarball on disk."""
+    rec = get_valid_package_record(pkg_name, version, output_dir, packages_info)
+    if rec is not None and rec.get("tarball_sha256"):
+        return str(rec["tarball_sha256"])
+    tarball_path = os.path.join(output_dir, f"{pkg_name}-{version}-1.tar.gz")
+    if os.path.isfile(tarball_path):
+        return compute_sha256(tarball_path)
+    return None
+
+
+def record_package_build(
+    build_dir: str,
+    pkg_name: str,
+    version: str,
+    tarball_path: str,
+    pkg_dir: str,
+    manifest: Any,
+    transitive_deps: Set[str],
+    output_dir: str,
+    manifests: Dict[str, Any],
+    packages_info: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Compute hashes for a built package and atomically update packages-info.toml."""
+    if packages_info is None:
+        packages_info = load_packages_info(build_dir)
+
+    deps_hashes: Dict[str, str] = {}
+    for dep in sorted(transitive_deps):
+        if dep == pkg_name:
+            continue
+        dep_manifest = manifests.get(dep)
+        if dep_manifest is None:
+            continue
+        dep_sha = get_current_tarball_sha256(
+            dep, dep_manifest.package.version, output_dir, packages_info
+        )
+        if dep_sha is not None:
+            deps_hashes[dep] = dep_sha
+
+    record: Dict[str, Any] = {
+        "version": str(version),
+        "tarball": os.path.basename(tarball_path),
+        "tarball_size": os.path.getsize(tarball_path),
+        "tarball_sha256": compute_sha256(tarball_path),
+        "recipe_sha256": compute_recipe_sha256(pkg_dir, manifest),
+        "built_at": _utc_now_iso(),
+        "deps": deps_hashes,
+    }
+    packages_info[pkg_name] = record
+    save_packages_info(build_dir, packages_info)
+    return record
+
+
+# ==============================================================================
+# sandbox-info.toml & live-info.toml
+# ==============================================================================
+
+def load_sandbox_info(build_dir: str) -> Dict[str, Any]:
+    return load_toml_safe(sandbox_info_path(build_dir))
+
+
+def record_sandbox_build(
+    build_dir: str,
+    output_path: str,
+    package_hashes: Dict[str, str],
+) -> Dict[str, Any]:
+    record: Dict[str, Any] = {
+        "tarball": os.path.basename(output_path),
+        "tarball_size": os.path.getsize(output_path),
+        "tarball_sha256": compute_sha256(output_path),
+        "built_at": _utc_now_iso(),
+        "packages": dict(sorted(package_hashes.items())),
+    }
+    lines = [
+        "# Auto-generated by fstools. Do not edit manually.",
+        f"tarball = {_format_str(record['tarball'])}",
+        f"tarball_size = {record['tarball_size']}",
+        f"tarball_sha256 = {_format_str(record['tarball_sha256'])}",
+        f"built_at = {_format_str(record['built_at'])}",
+        "",
+        "[packages]",
+    ]
+    for pkg_name, sha in record["packages"].items():
+        lines.append(f"{_format_key(pkg_name)} = {_format_str(sha)}")
+    lines.append("")
+    _atomic_write_text(sandbox_info_path(build_dir), "\n".join(lines))
+    return record
+
+
+def load_live_info(build_dir: str) -> Dict[str, Any]:
+    return load_toml_safe(live_info_path(build_dir))
+
+
+def record_live_build(
+    build_dir: str,
+    output_path: str,
+    groups: List[str],
+    package_hashes: Dict[str, str],
+) -> Dict[str, Any]:
+    record: Dict[str, Any] = {
+        "image": os.path.basename(output_path),
+        "image_size": os.path.getsize(output_path),
+        "image_sha256": compute_sha256(output_path),
+        "groups": list(groups),
+        "built_at": _utc_now_iso(),
+        "packages": dict(sorted(package_hashes.items())),
+    }
+    lines = [
+        "# Auto-generated by fstools. Do not edit manually.",
+        f"image = {_format_str(record['image'])}",
+        f"image_size = {record['image_size']}",
+        f"image_sha256 = {_format_str(record['image_sha256'])}",
+        f"groups = {_format_str_list(record['groups'])}",
+        f"built_at = {_format_str(record['built_at'])}",
+        "",
+        "[packages]",
+    ]
+    for pkg_name, sha in record["packages"].items():
+        lines.append(f"{_format_key(pkg_name)} = {_format_str(sha)}")
+    lines.append("")
+    _atomic_write_text(live_info_path(build_dir), "\n".join(lines))
+    return record
+
+
+# ==============================================================================
+# Bootstrap & Status Evaluation
+# ==============================================================================
+
+def init_packages_info(
+    packages_dir: str,
+    build_dir: str,
+    output_dir: str,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Scan existing package tarballs in topological order and populate packages-info.toml."""
+    from fstools.pkg import (
+        _toposort_packages,
+        check_package_staleness,
+        collect_deps,
+        load_all_manifests,
+    )
+
+    manifests = load_all_manifests(packages_dir)
+    ordered = _toposort_packages(set(manifests.keys()), manifests)
+    packages_info = load_packages_info(build_dir)
+
+    indexed: List[str] = []
+    already_tracked: List[str] = []
+    skipped_stale: List[Tuple[str, str]] = []
+    missing: List[str] = []
+
+    for pkg_name in ordered:
+        manifest = manifests[pkg_name]
+        version = manifest.package.version
+        pkg_dir = os.path.join(packages_dir, pkg_name)
+        tarball_name = f"{pkg_name}-{version}-1.tar.gz"
+        tarball_path = os.path.join(output_dir, tarball_name)
+
+        if not os.path.isfile(tarball_path):
+            missing.append(pkg_name)
+            continue
+
+        if not force and get_valid_package_record(pkg_name, version, output_dir, packages_info) is not None:
+            already_tracked.append(pkg_name)
+            continue
+
+        if not force:
+            mtime_reason = check_package_staleness(
+                tarball_path=tarball_path,
+                pkg_dir=pkg_dir,
+                manifest=manifest,
+                packages_dir=packages_dir,
+                output_dir=output_dir,
+                pkg_name=pkg_name,
+                manifests=manifests,
+            )
+            if mtime_reason is not None:
+                skipped_stale.append((pkg_name, mtime_reason))
+                continue
+
+        transitive_deps: Set[str] = set()
+        collect_deps(pkg_name, manifests, transitive_deps)
+        transitive_deps.discard(pkg_name)
+
+        deps_hashes: Dict[str, str] = {}
+        for dep in sorted(transitive_deps):
+            dep_manifest = manifests.get(dep)
+            if dep_manifest is None:
+                continue
+            dep_sha = get_current_tarball_sha256(
+                dep, dep_manifest.package.version, output_dir, packages_info
+            )
+            if dep_sha is not None:
+                deps_hashes[dep] = dep_sha
+
+        packages_info[pkg_name] = {
+            "version": str(version),
+            "tarball": tarball_name,
+            "tarball_size": os.path.getsize(tarball_path),
+            "tarball_sha256": compute_sha256(tarball_path),
+            "recipe_sha256": compute_recipe_sha256(pkg_dir, manifest),
+            "built_at": _utc_now_iso(),
+            "deps": deps_hashes,
+        }
+        indexed.append(pkg_name)
+
+    save_packages_info(build_dir, packages_info)
+    return {
+        "indexed": indexed,
+        "already_tracked": already_tracked,
+        "skipped_stale": skipped_stale,
+        "missing": missing,
+    }
+
+
+def evaluate_packages_status(
+    packages_dir: str,
+    build_dir: str,
+    output_dir: str,
+    group: Optional[str] = None,
+) -> Dict[str, Any]:
+    from fstools.pkg import (
+        _toposort_packages,
+        check_package_staleness,
+        load_all_manifests,
+    )
+
+    manifests = load_all_manifests(packages_dir)
+    if group:
+        subset = {name for name, m in manifests.items() if m.package.group == group}
+    else:
+        subset = set(manifests.keys())
+
+    ordered = _toposort_packages(subset, manifests)
+    packages_info = load_packages_info(build_dir)
+
+    fresh: List[str] = []
+    stale: List[Tuple[str, str]] = []
+    missing: List[str] = []
+    rebuilt_sim: Set[str] = set()
+
+    for pkg_name in ordered:
+        manifest = manifests[pkg_name]
+        version = manifest.package.version
+        pkg_dir = os.path.join(packages_dir, pkg_name)
+        tarball_path = os.path.join(output_dir, f"{pkg_name}-{version}-1.tar.gz")
+
+        if not os.path.isfile(tarball_path):
+            missing.append(pkg_name)
+            continue
+
+        reason = check_package_staleness(
+            tarball_path=tarball_path,
+            pkg_dir=pkg_dir,
+            manifest=manifest,
+            packages_dir=packages_dir,
+            output_dir=output_dir,
+            pkg_name=pkg_name,
+            rebuilt_packages=rebuilt_sim,
+            manifests=manifests,
+            build_dir=build_dir,
+            packages_info=packages_info,
+        )
+        if reason is not None:
+            stale.append((pkg_name, reason))
+            rebuilt_sim.add(pkg_name)
+        else:
+            fresh.append(pkg_name)
+
+    return {
+        "fresh": fresh,
+        "stale": stale,
+        "missing": missing,
+    }
+
+
+def _evaluate_artifact_status(
+    artifact_path: str,
+    info: Dict[str, Any],
+    size_key: str,
+    required_packages: List[str],
+    packages_dir: str,
+    build_dir: str,
+    output_dir: str,
+    expected_groups: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    from fstools.pkg import check_package_staleness, load_all_manifests
+
+    if not os.path.isfile(artifact_path):
+        return {
+            "state": "MISSING",
+            "reasons": ["artifact does not exist"],
+            "changed": [],
+            "stale_inputs": [],
+            "missing_inputs": [],
+        }
+
+    reasons: List[str] = []
+    changed: List[str] = []
+    stale_inputs: List[Tuple[str, str]] = []
+    missing_inputs: List[str] = []
+
+    if not info:
+        reasons.append("metadata missing (no *-info.toml record)")
+    else:
+        try:
+            if os.path.getsize(artifact_path) != int(info.get(size_key, -1)):
+                reasons.append("artifact modified externally (size mismatch)")
+        except (OSError, ValueError, TypeError):
+            reasons.append("artifact size check failed")
+
+        if expected_groups is not None:
+            recorded_groups = list(info.get("groups", []))
+            if sorted(recorded_groups) != sorted(expected_groups):
+                reasons.append(f"groups changed ({recorded_groups} -> {expected_groups})")
+
+    manifests = load_all_manifests(packages_dir)
+    packages_info = load_packages_info(build_dir)
+    recorded_pkgs = info.get("packages", {}) if isinstance(info.get("packages"), dict) else {}
+
+    for pkg_name in required_packages:
+        manifest = manifests.get(pkg_name)
+        if manifest is None:
+            continue
+        version = manifest.package.version
+        pkg_dir = os.path.join(packages_dir, pkg_name)
+        tarball_path = os.path.join(output_dir, f"{pkg_name}-{version}-1.tar.gz")
+
+        if not os.path.isfile(tarball_path):
+            missing_inputs.append(pkg_name)
+            continue
+
+        stale_reason = check_package_staleness(
+            tarball_path=tarball_path,
+            pkg_dir=pkg_dir,
+            manifest=manifest,
+            packages_dir=packages_dir,
+            output_dir=output_dir,
+            pkg_name=pkg_name,
+            manifests=manifests,
+            build_dir=build_dir,
+            packages_info=packages_info,
+        )
+        if stale_reason is not None:
+            stale_inputs.append((pkg_name, stale_reason))
+
+        if recorded_pkgs:
+            cur_sha = get_current_tarball_sha256(pkg_name, version, output_dir, packages_info)
+            if pkg_name not in recorded_pkgs:
+                changed.append(f"{pkg_name} (added)")
+            elif cur_sha != recorded_pkgs.get(pkg_name):
+                changed.append(f"{pkg_name} (rebuilt)")
+
+    if recorded_pkgs:
+        required_set = set(required_packages)
+        for old_pkg in sorted(recorded_pkgs.keys()):
+            if old_pkg not in required_set:
+                changed.append(f"{old_pkg} (removed)")
+
+    if missing_inputs:
+        reasons.append(f"{len(missing_inputs)} input package(s) missing")
+    if stale_inputs:
+        reasons.append(f"{len(stale_inputs)} input package(s) stale")
+    if changed:
+        reasons.append(f"{len(changed)} package(s) changed since build")
+
+    state = "STALE" if reasons else "UP-TO-DATE"
+    return {
+        "state": state,
+        "reasons": reasons,
+        "changed": changed,
+        "stale_inputs": stale_inputs,
+        "missing_inputs": missing_inputs,
+    }
+
+
+def evaluate_sandbox_status(
+    packages_dir: str,
+    build_dir: str,
+    output_dir: str,
+    sandbox_tarball: Optional[str] = None,
+) -> Dict[str, Any]:
+    from fstools.pkg import resolve_dependencies
+
+    target = sandbox_tarball or os.path.join(build_dir, "sandbox-root.tgz")
+    packages = resolve_dependencies({"base", "builder"}, packages_dir)
+    info = load_sandbox_info(build_dir)
+    return _evaluate_artifact_status(
+        artifact_path=target,
+        info=info,
+        size_key="tarball_size",
+        required_packages=packages,
+        packages_dir=packages_dir,
+        build_dir=build_dir,
+        output_dir=output_dir,
+    )
+
+
+def evaluate_live_status(
+    packages_dir: str,
+    build_dir: str,
+    output_dir: str,
+    groups: Optional[List[str]] = None,
+    image_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    from fstools.image import (
+        BOOTLOADER_PKG,
+        INITRAMFS_PKG,
+        KERNEL_PKG,
+        LIVE_INITRAMFS_PKG,
+        resolve_packages,
+    )
+    from fstools.pkg import load_all_manifests
+
+    effective_groups = list(groups) if groups is not None else ["base", "system"]
+    target = image_path or os.path.join(build_dir, "freeside-live.iso")
+    manifests = load_all_manifests(packages_dir)
+
+    resolved = resolve_packages(packages_dir, effective_groups)
+    seen = set(resolved)
+    for boot_pkg in (KERNEL_PKG, INITRAMFS_PKG, LIVE_INITRAMFS_PKG, BOOTLOADER_PKG):
+        if boot_pkg in manifests and boot_pkg not in seen:
+            resolved.append(boot_pkg)
+            seen.add(boot_pkg)
+
+    info = load_live_info(build_dir)
+    return _evaluate_artifact_status(
+        artifact_path=target,
+        info=info,
+        size_key="image_size",
+        required_packages=resolved,
+        packages_dir=packages_dir,
+        build_dir=build_dir,
+        output_dir=output_dir,
+        expected_groups=effective_groups,
+    )

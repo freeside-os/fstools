@@ -7,7 +7,17 @@ import subprocess
 import gzip
 import click
 from typing import List, Optional
-from fstools.pkg import resolve_package_dependencies, load_all_manifests, collect_deps
+from fstools.build_meta import (
+    get_current_tarball_sha256,
+    load_packages_info,
+    record_live_build,
+)
+from fstools.pkg import (
+    check_package_staleness,
+    collect_deps,
+    load_all_manifests,
+    resolve_package_dependencies,
+)
 
 HOST_DEPENDENCIES = ["mkfs.vfat", "mmd", "mcopy", "mksquashfs", "xorriso", "dd"]
 EXTRA_PACKAGES = ["fish"]
@@ -87,7 +97,7 @@ def resolve_packages(packages_dir: str, groups: List[str]) -> List[str]:
         if pkg in manifests:
             target_pkgs.add(pkg)
         else:
-            print(f"[-] WARNING: EXTRA_PACKAGES member '{pkg}' not found in manifests, skipping")
+            print(f"[-] WARNING: EXTRA_PACKAGES member '{pkg}' not found in manifests, skipping", file=sys.stderr)
 
     all_needed = set()
     for name in target_pkgs:
@@ -838,8 +848,9 @@ def image_group():
 @click.option("--build-dir", help="Path to build root directory")
 @click.option("--output", help="Output path for the final ISO image")
 @click.option("--groups", multiple=True, default=["base", "system"], help="Package groups to include (default: base system)")
+@click.option("--allow-stale", is_flag=True, help="Allow assembling live ISO even if input packages are stale")
 @click.pass_context
-def build_image_cmd(ctx, packages_dir, build_dir, output, groups):
+def build_image_cmd(ctx, packages_dir, build_dir, output, groups, allow_stale):
     """Assembles a bootable UEFI live ISO image from pre-compiled Freeside packages."""
     cfg = ctx.obj["CONFIG"]
     
@@ -867,6 +878,52 @@ def build_image_cmd(ctx, packages_dir, build_dir, output, groups):
         click.secho(f"[-] ERROR: Tarballs directory not found: {t_dir}", err=True, fg="red")
         sys.exit(1)
 
+    manifests = load_all_manifests(p_dir)
+    packages_info = load_packages_info(b_dir)
+    all_image_pkgs = resolve_packages(p_dir, list(groups))
+    seen_pkgs = set(all_image_pkgs)
+    for boot_pkg in (KERNEL_PKG, INITRAMFS_PKG, LIVE_INITRAMFS_PKG, BOOTLOADER_PKG):
+        if boot_pkg in manifests and boot_pkg not in seen_pkgs:
+            all_image_pkgs.append(boot_pkg)
+            seen_pkgs.add(boot_pkg)
+
+    missing_pkgs = []
+    stale_pkgs = []
+    for pkg_name in all_image_pkgs:
+        manifest = manifests.get(pkg_name)
+        if manifest is None:
+            continue
+        tb = find_package_tarball(p_dir, t_dir, pkg_name)
+        if not tb:
+            missing_pkgs.append(pkg_name)
+            continue
+        reason = check_package_staleness(
+            tarball_path=tb,
+            pkg_dir=os.path.join(p_dir, pkg_name),
+            manifest=manifest,
+            packages_dir=p_dir,
+            output_dir=t_dir,
+            pkg_name=pkg_name,
+            manifests=manifests,
+            build_dir=b_dir,
+            packages_info=packages_info,
+        )
+        if reason is not None:
+            stale_pkgs.append((pkg_name, reason))
+
+    if missing_pkgs:
+        click.secho(f"[-] ERROR: Missing required package tarballs: {', '.join(missing_pkgs)}", err=True, fg="red")
+        sys.exit(1)
+
+    if stale_pkgs:
+        if not allow_stale:
+            click.secho("[-] ERROR: Refusing to build live ISO with stale input packages:", err=True, fg="red")
+            for pkg_name, reason in stale_pkgs:
+                click.secho(f"    - {pkg_name}: {reason}", err=True, fg="red")
+            click.echo("Rebuild stale packages first or pass --allow-stale.", err=True)
+            sys.exit(1)
+        click.secho(f"[-] WARNING: proceeding with {len(stale_pkgs)} stale input package(s) (--allow-stale).", err=True, fg="yellow")
+
     iso_staging = os.path.join(b_dir, "iso_staging")
     if os.path.exists(iso_staging):
         shutil.rmtree(iso_staging)
@@ -880,6 +937,15 @@ def build_image_cmd(ctx, packages_dir, build_dir, output, groups):
         build_efi_image(iso_staging)
         build_squashfs_rootfs(p_dir, t_dir, b_dir, iso_staging, list(groups))
         build_iso(iso_staging, out_path)
+        package_hashes = {}
+        for pkg_name in all_image_pkgs:
+            manifest = manifests.get(pkg_name)
+            if manifest is None:
+                continue
+            sha = get_current_tarball_sha256(pkg_name, manifest.package.version, t_dir, packages_info)
+            if sha is not None:
+                package_hashes[pkg_name] = sha
+        record_live_build(b_dir, out_path, list(groups), package_hashes)
     finally:
         if os.path.exists(iso_staging):
             shutil.rmtree(iso_staging)
