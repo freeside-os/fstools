@@ -231,6 +231,24 @@ def create_runtime_directories(staging_dir: str):
     os.chmod(os.path.join(staging_dir, "tmp"), 0o1777)
 
 
+def update_hwdb(staging_dir: str) -> None:
+    """Compile /usr/lib/udev/hwdb.bin from hwdb.d definitions if present."""
+    hwdb_d = os.path.join(staging_dir, "usr/lib/udev/hwdb.d")
+    if not os.path.isdir(hwdb_d):
+        return
+
+    hwdb_bin = shutil.which("systemd-hwdb")
+    if hwdb_bin is None:
+        print("[-] WARNING: systemd-hwdb not found on host, skipping hwdb.bin generation")
+        return
+
+    print("[*] Compiling udev hardware database (/usr/lib/udev/hwdb.bin)...")
+    subprocess.run(
+        [hwdb_bin, "update", "--usr", f"--root={staging_dir}"],
+        check=True,
+    )
+
+
 def fix_musl_dynamic_linker(staging_dir: str):
     linker_path = os.path.join(staging_dir, "usr/lib/ld-musl-x86_64.so.1")
     libc_path = os.path.join(staging_dir, "usr/lib/libc.so")
@@ -585,11 +603,11 @@ def provision_etc(staging_dir: str):
 
     print(f"[+] Provisioned {copied} items into /etc")
 
-    # Mask subvolume mounts and firstboot incompatible with live volatile overlay
-    print("[*] Masking etc.mount, var.mount, home.mount, and systemd-firstboot.service (incompatible with live volatile overlay)...")
+    # Mask home.mount and firstboot incompatible with live volatile overlay
+    print("[*] Masking home.mount and systemd-firstboot.service (incompatible with live volatile overlay)...")
     mask_dir = os.path.join(target_etc, "systemd/system")
     os.makedirs(mask_dir, exist_ok=True)
-    for unit in ["etc.mount", "var.mount", "home.mount", "systemd-firstboot.service"]:
+    for unit in ["home.mount", "systemd-firstboot.service"]:
         unit_path = os.path.join(mask_dir, unit)
         if not os.path.exists(unit_path):
             os.symlink("/dev/null", unit_path)
@@ -660,6 +678,7 @@ def create_offline_archives(packages_dir: str, tarballs_dir: str, build_dir: str
             create_runtime_directories(group_staging)
             fix_permissions(group_staging)
             fix_musl_dynamic_linker(group_staging)
+            update_hwdb(group_staging)
 
             # Tar the staging directory with zstd compression
             subprocess.run([
@@ -711,6 +730,7 @@ def build_squashfs_rootfs(packages_dir: str, tarballs_dir: str, build_dir: str, 
 
         create_runtime_directories(sq_staging)
         provision_etc(sq_staging)
+        update_hwdb(sq_staging)
         stage_package_cache(sq_staging, packages_dir, tarballs_dir, build_dir, resolved)
         create_offline_archives(packages_dir, tarballs_dir, build_dir, sq_staging)
 

@@ -23,6 +23,7 @@ REQUIRED_BOOT_PACKAGES = [
     "kmod",
     "bash",
     "libcap",
+    "libxcrypt",
     "openssl",
     "xz",
     "zstd",
@@ -208,6 +209,58 @@ def inject_boot_symlinks(staging_dir: str):
             f.write(OOM_OVERRIDE_CONTENT)
 
 
+def inject_etc_overlay_units(staging_dir: str) -> None:
+    """Inject initrd service to mount @var and /etc OverlayFS before switch-root."""
+    print("[*] Injecting initrd /etc OverlayFS mount service...")
+
+    # Place tmpfiles config outside /etc/tmpfiles.d/ so early initrd tmpfiles
+    # does not run it before @var is mounted.
+    freeside_etc = os.path.join(staging_dir, "etc/freeside")
+    os.makedirs(freeside_etc, exist_ok=True)
+    with open(os.path.join(freeside_etc, "initrd-etc-overlay.conf"), "w") as f:
+        f.write(
+            "d /sysroot/var/lib 0755 root root - -\n"
+            "d /sysroot/var/lib/freeside 0755 root root - -\n"
+            "d /sysroot/var/lib/freeside/mutable-etc 0755 root root - -\n"
+            "d /sysroot/var/lib/freeside/etc-work 0700 root root - -\n"
+        )
+
+    systemd_sys = os.path.join(staging_dir, "etc/systemd/system")
+    os.makedirs(systemd_sys, exist_ok=True)
+
+    # Use a .service rather than .mount units so systemd does not synthesize
+    # BindsTo/After=dev-disk-by\x2dlabel-freeside_system.device before
+    # evaluating ConditionKernelCommandLine=!freeside.live on the Live ISO.
+    svc_name = "freeside-initrd-etc-overlay.service"
+    with open(os.path.join(systemd_sys, svc_name), "w") as f:
+        f.write(
+            "[Unit]\n"
+            "Description=Mount Persistent @var and /etc OverlayFS in Initrd\n"
+            "DefaultDependencies=no\n"
+            "ConditionKernelCommandLine=!freeside.live\n"
+            "Requires=sysroot.mount\n"
+            "After=sysroot.mount\n"
+            "Before=initrd-fs.target\n"
+            "\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "RemainAfterExit=yes\n"
+            "ExecStart=/usr/bin/mount -t btrfs -o subvol=@var,compress=zstd:3 /dev/disk/by-label/freeside_system /sysroot/var\n"
+            "ExecStart=/usr/bin/systemd-tmpfiles --create /etc/freeside/initrd-etc-overlay.conf\n"
+            "ExecStart=/usr/bin/mount -t overlay overlay -o lowerdir=/sysroot/usr/share/freeside/etc,upperdir=/sysroot/var/lib/freeside/mutable-etc,workdir=/sysroot/var/lib/freeside/etc-work,redirect_dir=on,index=on,xino=on /sysroot/etc\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=initrd-fs.target\n"
+        )
+
+    wants_dir = os.path.join(systemd_sys, "initrd-fs.target.wants")
+    os.makedirs(wants_dir, exist_ok=True)
+    link_path = os.path.join(wants_dir, svc_name)
+    if os.path.exists(link_path) or os.path.islink(link_path):
+        os.remove(link_path)
+    os.symlink(f"../{svc_name}", link_path)
+
+
 
 
 def build_cpio_archive(staging_dir: str, output_path: str):
@@ -365,6 +418,7 @@ def build_initrd_cmd(ctx, packages_dir, output, work_dir):
 
 
         inject_boot_symlinks(staging_dir)
+        inject_etc_overlay_units(staging_dir)
         build_cpio_archive(staging_dir, out_path)
     finally:
         if os.path.exists(staging_dir):
