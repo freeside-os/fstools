@@ -1,8 +1,7 @@
 import os
 from click.testing import CliRunner
-import pytest
 from fstools.cli import main
-from fstools.common import load_config, FstoolsConfig
+from fstools.common import load_config
 
 def test_cli_help():
     runner = CliRunner()

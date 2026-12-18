@@ -4,7 +4,6 @@ import tarfile
 import tomllib
 import shutil
 import subprocess
-import gzip
 import click
 from typing import List, Optional
 from fstools.build_meta import (
@@ -16,7 +15,6 @@ from fstools.pkg import (
     check_package_staleness,
     collect_deps,
     load_all_manifests,
-    resolve_package_dependencies,
 )
 
 HOST_DEPENDENCIES = ["mkfs.vfat", "mmd", "mcopy", "mksquashfs", "xorriso", "dd"]
@@ -152,42 +150,136 @@ def find_package_tarball(packages_dir: str, tarballs_dir: str, pkg_name: str) ->
     return None
 
 
-def extract_package_tarball(tarball_path: str, dest_dir: str):
+def _sanitize_tar_rel_path(raw: str) -> str:
+    """Normalize a tar member path into a clean relative path, rejecting traversal."""
+    if "\x00" in raw or "\n" in raw or "\r" in raw:
+        raise ValueError(f"Control character in tar path: {raw!r}")
+    parts: List[str] = []
+    for comp in raw.split("/"):
+        if comp in ("", "."):
+            continue
+        if comp == "..":
+            raise ValueError(f"Unsafe tar path traversal: {raw!r}")
+        parts.append(comp)
+    return "/".join(parts)
+
+
+def _relocate_immutable_etc(rel_path: str) -> str:
+    """Relocate package /etc payloads into /usr/share/freeside/etc (matching straylight)."""
+    if rel_path == "etc":
+        return "usr/share/freeside/etc"
+    if rel_path.startswith("etc/"):
+        return f"usr/share/freeside/{rel_path}"
+    return rel_path
+
+
+def _ensure_contained_target(
+    dest_dir: str, dest_real: str, rel_path: str, create_parents: bool = True
+) -> str:
+    """Verify every parent component stays inside dest_real (blocking symlink escapes)."""
+    parts = rel_path.split("/")
+    cur = dest_dir
+    for part in parts[:-1]:
+        cur = os.path.join(cur, part)
+        if os.path.lexists(cur):
+            resolved = os.path.realpath(cur)
+            if resolved != dest_real and not resolved.startswith(dest_real + os.sep):
+                raise ValueError(f"Tar parent path escapes destination root: {rel_path!r}")
+            if not os.path.isdir(cur):
+                raise ValueError(f"Tar parent path is not a directory: {rel_path!r}")
+        elif create_parents:
+            os.makedirs(cur, exist_ok=True)
+        else:
+            raise ValueError(f"Tar target parent does not exist: {rel_path!r}")
+    parent_real = os.path.realpath(cur)
+    if parent_real != dest_real and not parent_real.startswith(dest_real + os.sep):
+        raise ValueError(f"Tar parent path escapes destination root: {rel_path!r}")
+    return os.path.join(parent_real, parts[-1])
+
+
+def extract_package_tarball(tarball_path: str, dest_dir: str, pkg_name: Optional[str] = None):
+    dest_real = os.path.realpath(dest_dir)
+    is_root = os.geteuid() == 0
+    owned_paths = set()
+    deferred_hardlinks: List[tuple[str, str]] = []
+
     with tarfile.open(tarball_path, "r:gz") as tar:
         for member in tar.getmembers():
-            name = member.name.lstrip("./")
-            if not name or name.startswith("meta/") or name == "meta":
+            clean_name = _sanitize_tar_rel_path(member.name)
+            if not clean_name or clean_name == "meta" or clean_name.startswith("meta/"):
                 continue
 
-            target_path = os.path.join(dest_dir, name)
+            name = _relocate_immutable_etc(clean_name)
+            target_path = _ensure_contained_target(dest_dir, dest_real, name)
 
             if member.isdir():
-                if os.path.islink(target_path) and os.path.isdir(target_path):
-                    continue
+                if os.path.islink(target_path):
+                    link_real = os.path.realpath(target_path)
+                    if link_real != dest_real and not link_real.startswith(dest_real + os.sep):
+                        raise ValueError(f"Tar directory resolves outside destination root: {name!r}")
+                    if os.path.isdir(target_path):
+                        continue
+                    os.remove(target_path)
+                created = not os.path.exists(target_path)
                 os.makedirs(target_path, exist_ok=True)
+                if created:
+                    if is_root:
+                        os.chown(target_path, member.uid, member.gid)
+                    os.chmod(target_path, member.mode & 0o7777)
 
             elif member.issym():
-                os.makedirs(os.path.dirname(target_path), exist_ok=True)
                 if os.path.islink(target_path) or os.path.exists(target_path):
-                    os.remove(target_path)
+                    if os.path.isdir(target_path) and not os.path.islink(target_path):
+                        shutil.rmtree(target_path)
+                    else:
+                        os.remove(target_path)
                 os.symlink(member.linkname, target_path)
+                if is_root:
+                    os.lchown(target_path, member.uid, member.gid)
+                owned_paths.add(name)
 
             elif member.islnk():
-                link_target = os.path.join(dest_dir, member.linkname.lstrip("./"))
-                os.makedirs(os.path.dirname(target_path), exist_ok=True)
-                if os.path.islink(target_path) or os.path.exists(target_path):
-                    os.remove(target_path)
-                os.link(link_target, target_path)
+                raw_target = _sanitize_tar_rel_path(member.linkname)
+                if not raw_target or raw_target == "meta" or raw_target.startswith("meta/"):
+                    raise ValueError(f"Invalid tar hardlink target: {member.linkname!r}")
+                deferred_hardlinks.append((name, _relocate_immutable_etc(raw_target)))
 
             elif member.isreg():
-                os.makedirs(os.path.dirname(target_path), exist_ok=True)
                 if os.path.islink(target_path) or os.path.exists(target_path):
-                    os.remove(target_path)
+                    if os.path.isdir(target_path) and not os.path.islink(target_path):
+                        shutil.rmtree(target_path)
+                    else:
+                        os.remove(target_path)
                 fileobj = tar.extractfile(member)
                 if fileobj:
                     with open(target_path, "wb") as out:
                         shutil.copyfileobj(fileobj, out)
+                    if is_root:
+                        os.chown(target_path, member.uid, member.gid)
                     os.chmod(target_path, member.mode & 0o7777)
+                owned_paths.add(name)
+
+    for link_rel, target_rel in deferred_hardlinks:
+        target_path = _ensure_contained_target(dest_dir, dest_real, link_rel)
+        link_src = _ensure_contained_target(dest_dir, dest_real, target_rel, create_parents=False)
+        if os.path.islink(link_src):
+            src_real = os.path.realpath(link_src)
+            if src_real != dest_real and not src_real.startswith(dest_real + os.sep):
+                raise ValueError(f"Hardlink target escapes destination root: {target_rel!r}")
+        if not os.path.lexists(link_src) or os.path.isdir(link_src):
+            raise ValueError(f"Hardlink target missing or directory: {target_rel!r}")
+        if os.path.islink(target_path) or os.path.exists(target_path):
+            os.remove(target_path)
+        os.link(link_src, target_path)
+        owned_paths.add(link_rel)
+
+    if pkg_name:
+        db_dir = os.path.join(dest_dir, "usr", "lib", "freeside", "db")
+        os.makedirs(db_dir, exist_ok=True)
+        db_file = os.path.join(db_dir, f"{pkg_name}.files")
+        with open(db_file, "w", encoding="utf-8") as f:
+            for rel_path in sorted(owned_paths):
+                f.write(f"{rel_path}\n")
 
 
 def extract_file_from_tarball(tarball_path: str, member_path: str, output_path: str) -> bool:
@@ -275,14 +367,20 @@ def fix_permissions(staging_dir: str):
         for d in dirs:
             dpath = os.path.join(root, d)
             if not os.path.islink(dpath):
-                os.chmod(dpath, 0o755)
+                st_mode = os.lstat(dpath).st_mode
+                if st_mode & 0o1000:
+                    # Preserve sticky bit directories such as /tmp (0o1777)
+                    os.chmod(dpath, st_mode & 0o7777)
+                else:
+                    os.chmod(dpath, (st_mode & 0o6000) | 0o755)
 
     usr_bin = os.path.join(staging_dir, "usr/bin")
     if os.path.isdir(usr_bin):
         for f in os.listdir(usr_bin):
             fpath = os.path.join(usr_bin, f)
             if os.path.isfile(fpath) and not os.path.islink(fpath):
-                os.chmod(fpath, 0o755)
+                st_mode = os.lstat(fpath).st_mode
+                os.chmod(fpath, (st_mode & 0o6000) | 0o755)
 
     usr_lib = os.path.join(staging_dir, "usr/lib")
     if os.path.isdir(usr_lib):
@@ -592,13 +690,16 @@ def provision_etc(staging_dir: str):
         src = os.path.join(stock_etc, item)
         dst = os.path.join(target_etc, item)
 
-        if os.path.isfile(src):
+        if os.path.islink(src):
+            if os.path.islink(dst) or os.path.exists(dst):
+                os.remove(dst)
+            os.symlink(os.readlink(src), dst)
+            copied += 1
+        elif os.path.isfile(src):
             shutil.copy2(src, dst)
             copied += 1
         elif os.path.isdir(src):
-            if os.path.exists(dst):
-                shutil.rmtree(dst)
-            shutil.copytree(src, dst, symlinks=True)
+            shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
             copied += 1
 
     print(f"[+] Provisioned {copied} items into /etc")
@@ -631,20 +732,33 @@ def stage_package_cache(staging_dir: str, packages_dir: str, tarballs_dir: str, 
     pkg_cache = os.path.join(cache_dir, "packages")
     os.makedirs(pkg_cache, exist_ok=True)
 
+    # Expose cache at /var/cache/straylight/packages as well so straylight & installer share one store
+    straylight_cache_parent = os.path.join(staging_dir, "var/cache/straylight")
+    os.makedirs(straylight_cache_parent, exist_ok=True)
+    straylight_cache_link = os.path.join(straylight_cache_parent, "packages")
+    if not os.path.lexists(straylight_cache_link):
+        os.symlink("../freeside/packages", straylight_cache_link)
+
     sandbox_tgz = os.path.join(build_dir, "sandbox-root.tgz")
     if os.path.isfile(sandbox_tgz):
         shutil.copy2(sandbox_tgz, os.path.join(cache_dir, "sandbox-root.tgz"))
-        print(f"    Cached sandbox-root.tgz")
+        print("    Cached sandbox-root.tgz")
     else:
         print("[-] WARNING: sandbox-root.tgz not found, skipping cache")
 
+    manifests = load_all_manifests(packages_dir)
+    live_image_pkgs = sorted(
+        name for name, m in manifests.items() if m.package.group == "live-image"
+    )
+    packages_to_cache = list(dict.fromkeys(list(resolved_packages) + live_image_pkgs))
+
     cached = 0
-    for pkg_name in resolved_packages:
+    for pkg_name in packages_to_cache:
         tarball = find_package_tarball(packages_dir, tarballs_dir, pkg_name)
         if tarball:
             shutil.copy2(tarball, pkg_cache)
             cached += 1
-    print(f"    Cached {cached}/{len(resolved_packages)} package tarballs")
+    print(f"    Cached {cached}/{len(packages_to_cache)} package tarballs")
 
 
 def create_offline_archives(packages_dir: str, tarballs_dir: str, build_dir: str, sq_staging: str):
@@ -671,7 +785,7 @@ def create_offline_archives(packages_dir: str, tarballs_dir: str, build_dir: str
             for pkg_name in resolved:
                 tarball = find_package_tarball(packages_dir, tarballs_dir, pkg_name)
                 if tarball:
-                    extract_package_tarball(tarball, group_staging)
+                    extract_package_tarball(tarball, group_staging, pkg_name=pkg_name)
             
             # Apply layout fixes similar to the live rootfs
             create_usrmerge_layout(group_staging)
@@ -720,7 +834,7 @@ def build_squashfs_rootfs(packages_dir: str, tarballs_dir: str, build_dir: str, 
             tarball = find_package_tarball(packages_dir, tarballs_dir, pkg_name)
             if tarball:
                 print(f"    Extracting {pkg_name}...")
-                extract_package_tarball(tarball, sq_staging)
+                extract_package_tarball(tarball, sq_staging, pkg_name=pkg_name)
                 extracted += 1
             else:
                 print(f"[-] WARNING: Tarball not found for {pkg_name}")
@@ -816,7 +930,7 @@ def build_efi_image(iso_staging: str):
     os.makedirs(os.path.dirname(efiboot), exist_ok=True)
 
     subprocess.run(["dd", "if=/dev/zero", f"of={efiboot}", "bs=1M", f"count={EFI_IMAGE_SIZE_MB}"], check=True, capture_output=True)
-    subprocess.run(["mkfs.vfat", f"-F", EFI_FAT_TYPE, "-n", EFI_LABEL, efiboot], check=True, capture_output=True)
+    subprocess.run(["mkfs.vfat", "-F", EFI_FAT_TYPE, "-n", EFI_LABEL, efiboot], check=True, capture_output=True)
 
     def mmd(path):
         subprocess.run(["mmd", "-i", efiboot, f"::{path}"], check=True, capture_output=True)

@@ -5,6 +5,7 @@ description = "Freeside OS Developer and Builder Tools consolidation"
 requires-python = ">=3.12"
 dependencies = [
     "click>=8.1",
+    "cryptography>=42.0",
     "rich>=13.0",
 ]
 
@@ -28,3 +29,6 @@ testpaths = ["tests"]
 
 [tool.ruff]
 target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

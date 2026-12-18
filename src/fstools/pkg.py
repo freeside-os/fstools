@@ -1,5 +1,6 @@
 import glob
 import os
+import stat
 import sys
 import re
 import shutil
@@ -15,7 +16,7 @@ from typing import List, Dict, Optional, Set, Tuple
 from datetime import datetime
 import json
 import click
-from fstools.common import compute_sha256
+from fstools.common import FstoolsConfig, compute_sha256
 from fstools.build_meta import (
     compute_recipe_sha256,
     get_current_tarball_sha256,
@@ -584,26 +585,67 @@ def verify_package(pkg_name: str, all_pkg_dirs: set, manifests: dict, packages_d
 def generate_files_ledger(staging_dir: str) -> str:
     """Generates the meta/files.toml file registry list."""
     entries = []
-    for root, _, files in os.walk(staging_dir):
-        if os.path.relpath(root, staging_dir).startswith("meta"):
+    seen_inodes: Dict[Tuple[int, int], str] = {}
+
+    for root, dirs, files in os.walk(staging_dir):
+        dirs.sort()
+        files.sort()
+        rel_root = os.path.relpath(root, staging_dir)
+        if rel_root == "meta" or rel_root.startswith("meta" + os.sep):
             continue
+        if rel_root == ".":
+            dirs[:] = [d for d in dirs if d != "meta"]
+
         for file in files:
             full_path = os.path.join(root, file)
-            if os.path.islink(full_path):
-                continue
-            if not os.path.isfile(full_path):
-                continue
-            
+            lstat_info = os.lstat(full_path)
             rel_path = os.path.relpath(full_path, staging_dir)
             path_str = f"./{rel_path}"
+
+            if os.path.islink(full_path):
+                target = os.readlink(full_path)
+                entries.append(
+                    f"[[files]]\n"
+                    f"path = {json.dumps(path_str)}\n"
+                    f'type = "symlink"\n'
+                    f"target = {json.dumps(target)}\n"
+                    f"uid = {lstat_info.st_uid}\n"
+                    f"gid = {lstat_info.st_gid}\n"
+                )
+                continue
+
+            if not stat.S_ISREG(lstat_info.st_mode):
+                continue
+
+            inode_key = (lstat_info.st_dev, lstat_info.st_ino)
+            if lstat_info.st_nlink > 1 and inode_key in seen_inodes:
+                entries.append(
+                    f"[[files]]\n"
+                    f"path = {json.dumps(path_str)}\n"
+                    f'type = "hardlink"\n'
+                    f"target = {json.dumps(seen_inodes[inode_key])}\n"
+                )
+                continue
+
+            if lstat_info.st_nlink > 1:
+                seen_inodes[inode_key] = path_str
+
             sha256 = compute_sha256(full_path)
-            stat_info = os.stat(full_path)
-            size = stat_info.st_size
-            mode = f"{stat_info.st_mode & 0o7777:04o}"
-            uid = stat_info.st_uid
-            gid = stat_info.st_gid
-            
-            entries.append(f"[[files]]\npath = \"{path_str}\"\nsha256 = \"{sha256}\"\nsize = {size}\nmode = \"{mode}\"\nuid = {uid}\ngid = {gid}\n")
+            size = lstat_info.st_size
+            mode = f"{lstat_info.st_mode & 0o7777:04o}"
+            uid = lstat_info.st_uid
+            gid = lstat_info.st_gid
+
+            entries.append(
+                f"[[files]]\n"
+                f"path = {json.dumps(path_str)}\n"
+                f'type = "file"\n'
+                f"sha256 = {json.dumps(sha256)}\n"
+                f"size = {size}\n"
+                f"mode = {json.dumps(mode)}\n"
+                f"uid = {uid}\n"
+                f"gid = {gid}\n"
+            )
     return "\n".join(entries)
 
 
@@ -859,7 +901,9 @@ def build_package_impl(
         env[k] = str(v)
 
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    log_path = os.path.join(build_dir, f"{pkg_name}-{ts}.log")
+    logs_dir = os.path.join(build_dir, "logs")
+    os.makedirs(logs_dir, exist_ok=True)
+    log_path = os.path.join(logs_dir, f"{pkg_name}-{ts}.log")
     print(f"{prefix}Logging build output to {log_path}")
 
     build_success = False
@@ -1243,10 +1287,14 @@ def info_cmd(ctx, pkgname, simple):
             
             for src in manifest.sources:
                 src_dict = {}
-                if src.url: src_dict["url"] = src.url
-                if src.file: src_dict["file"] = src.file
-                if src.git: src_dict["git"] = src.git
-                if src.ref != "HEAD": src_dict["ref"] = src.ref
+                if src.url:
+                    src_dict["url"] = src.url
+                if src.file:
+                    src_dict["file"] = src.file
+                if src.git:
+                    src_dict["git"] = src.git
+                if src.ref != "HEAD":
+                    src_dict["ref"] = src.ref
                 if src.checksum:
                     src_dict["checksum"] = {
                         "algorithm": src.checksum.algorithm,
@@ -1539,8 +1587,11 @@ def checksum_cmd(target: str, insecure: bool):
 def logs_cmd(ctx, pkgname: str, tail: int):
     """Display extracted compiler errors and tail output from the latest build log."""
     cfg = ctx.obj["CONFIG"]
-    pattern = os.path.join(cfg.build_dir, f"{pkgname}-*.log")
+    pattern = os.path.join(cfg.build_dir, "logs", f"{pkgname}-*.log")
     log_files = sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)
+    if not log_files:
+        legacy_pattern = os.path.join(cfg.build_dir, f"{pkgname}-*.log")
+        log_files = sorted(glob.glob(legacy_pattern), key=os.path.getmtime, reverse=True)
     if not log_files:
         click.secho(f"No build logs found for package '{pkgname}' in {cfg.build_dir}.", err=True, fg="red")
         sys.exit(1)
