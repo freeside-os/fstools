@@ -200,6 +200,8 @@ def test_real_system_profiles_toml_resolves_cleanly():
     workspace_root = Path(__file__).resolve().parents[2]
     profiles_path = workspace_root / "system" / "profiles.toml"
     packages_dir = workspace_root / "packages"
+    if not profiles_path.is_file() or not packages_dir.is_dir():
+        pytest.skip("Requires full freeside workspace (system/profiles.toml and packages/)")
 
     manifests = load_all_manifests(str(packages_dir))
     profiles = load_profiles(str(profiles_path))
