@@ -5,7 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from fstools.image import extract_package_tarball, fix_permissions
+from fstools.image import (
+    _ensure_contained_target,
+    _is_within_root,
+    extract_package_tarball,
+    fix_permissions,
+)
 from fstools.initrd import extract_early_boot_payload
 from fstools.sandbox import extract_sandbox_package
 
@@ -200,3 +205,16 @@ def test_fix_permissions_preserves_setuid_and_sticky_bits(tmp_path: Path):
     assert (os.lstat(staging / "tmp").st_mode & 0o7777) == 0o1777
     assert (os.lstat(suid_bin).st_mode & 0o7777) == 0o4755
     assert (os.lstat(normal_bin).st_mode & 0o7777) == 0o0755
+
+
+def test_is_within_root_handles_filesystem_root():
+    assert _is_within_root("/", "/")
+    assert _is_within_root("/usr", "/")
+    assert _is_within_root("/usr/include", "/")
+
+    assert _is_within_root("/tmp/dest", "/tmp/dest")
+    assert _is_within_root("/tmp/dest/usr", "/tmp/dest")
+    assert not _is_within_root("/tmp/dest2", "/tmp/dest")
+    assert not _is_within_root("/etc/passwd", "/tmp/dest")
+
+    assert _ensure_contained_target("/", "/", "usr/include", create_parents=False) == "/usr/include"

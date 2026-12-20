@@ -173,6 +173,12 @@ def _relocate_immutable_etc(rel_path: str) -> str:
     return rel_path
 
 
+def _is_within_root(resolved_path: str, dest_real: str) -> bool:
+    """Return True if resolved_path is dest_real or contained within it."""
+    prefix = dest_real if dest_real.endswith(os.sep) else dest_real + os.sep
+    return resolved_path == dest_real or resolved_path.startswith(prefix)
+
+
 def _ensure_contained_target(
     dest_dir: str, dest_real: str, rel_path: str, create_parents: bool = True
 ) -> str:
@@ -183,7 +189,7 @@ def _ensure_contained_target(
         cur = os.path.join(cur, part)
         if os.path.lexists(cur):
             resolved = os.path.realpath(cur)
-            if resolved != dest_real and not resolved.startswith(dest_real + os.sep):
+            if not _is_within_root(resolved, dest_real):
                 raise ValueError(f"Tar parent path escapes destination root: {rel_path!r}")
             if not os.path.isdir(cur):
                 raise ValueError(f"Tar parent path is not a directory: {rel_path!r}")
@@ -192,7 +198,7 @@ def _ensure_contained_target(
         else:
             raise ValueError(f"Tar target parent does not exist: {rel_path!r}")
     parent_real = os.path.realpath(cur)
-    if parent_real != dest_real and not parent_real.startswith(dest_real + os.sep):
+    if not _is_within_root(parent_real, dest_real):
         raise ValueError(f"Tar parent path escapes destination root: {rel_path!r}")
     return os.path.join(parent_real, parts[-1])
 
@@ -215,7 +221,7 @@ def extract_package_tarball(tarball_path: str, dest_dir: str, pkg_name: Optional
             if member.isdir():
                 if os.path.islink(target_path):
                     link_real = os.path.realpath(target_path)
-                    if link_real != dest_real and not link_real.startswith(dest_real + os.sep):
+                    if not _is_within_root(link_real, dest_real):
                         raise ValueError(f"Tar directory resolves outside destination root: {name!r}")
                     if os.path.isdir(target_path):
                         continue
@@ -264,7 +270,7 @@ def extract_package_tarball(tarball_path: str, dest_dir: str, pkg_name: Optional
         link_src = _ensure_contained_target(dest_dir, dest_real, target_rel, create_parents=False)
         if os.path.islink(link_src):
             src_real = os.path.realpath(link_src)
-            if src_real != dest_real and not src_real.startswith(dest_real + os.sep):
+            if not _is_within_root(src_real, dest_real):
                 raise ValueError(f"Hardlink target escapes destination root: {target_rel!r}")
         if not os.path.lexists(link_src) or os.path.isdir(link_src):
             raise ValueError(f"Hardlink target missing or directory: {target_rel!r}")

@@ -5,7 +5,6 @@ description = "Freeside OS Developer and Builder Tools consolidation"
 requires-python = ">=3.12"
 dependencies = [
     "click>=8.1",
-    "cryptography>=42.0",
     "rich>=13.0",
 ]
 

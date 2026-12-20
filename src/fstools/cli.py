@@ -9,7 +9,6 @@ from fstools.common import load_config
 from fstools.pkg import pkg_group
 from fstools.image import image_group
 from fstools.initrd import initrd_group
-from fstools.repo import repo_group
 from fstools.sandbox import sandbox_group
 
 @click.group()
@@ -100,7 +99,6 @@ def status_cmd(ctx, group, verbose, as_json):
 main.add_command(pkg_group)
 main.add_command(image_group)
 main.add_command(initrd_group)
-main.add_command(repo_group)
 main.add_command(sandbox_group)
 
 if __name__ == "__main__":
