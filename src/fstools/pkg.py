@@ -18,7 +18,10 @@ import json
 import click
 from fstools.common import FstoolsConfig, compute_sha256
 from fstools.build_meta import (
+    collect_deps_hashes,
     compute_recipe_sha256,
+    detect_clean_git_commit,
+    format_build_provenance_toml,
     get_current_tarball_sha256,
     get_valid_package_record,
     init_packages_info,
@@ -958,18 +961,35 @@ def build_package_impl(
     with open(os.path.join(staging_dir, "meta/files.toml"), "w", encoding="utf-8") as f:
         f.write(ledger_content)
 
-    os.makedirs(output_dir, exist_ok=True)
-    if os.path.lexists(tarball_path):
-        os.unlink(tarball_path)
-    print(f"{prefix}Creating tarball: {tarball_name}")
-    subprocess.run(["tar", "-czf", tarball_path, "-C", staging_dir, "."], check=True)
-
     effective_manifests = manifests if manifests is not None else load_all_manifests_safe(packages_dir)
     if pkg_name not in effective_manifests:
         effective_manifests = {**effective_manifests, pkg_name: manifest}
     transitive_deps: Set[str] = set()
     collect_deps(pkg_name, effective_manifests, transitive_deps)
     transitive_deps.discard(pkg_name)
+
+    pkg_info_map = packages_info if packages_info is not None else load_packages_info(build_dir)
+    deps_hashes = collect_deps_hashes(
+        pkg_name, transitive_deps, output_dir, effective_manifests, pkg_info_map
+    )
+    recipe_sha = compute_recipe_sha256(pkg_dir, manifest)
+    src_commit = detect_clean_git_commit(packages_dir, pkg_name)
+    build_toml = format_build_provenance_toml(
+        pkg_name=pkg_name,
+        version=pkg_version,
+        recipe_sha256=recipe_sha,
+        deps_hashes=deps_hashes,
+        src_commit=src_commit,
+    )
+    with open(os.path.join(staging_dir, "meta/build.toml"), "w", encoding="utf-8") as f:
+        f.write(build_toml)
+
+    os.makedirs(output_dir, exist_ok=True)
+    if os.path.lexists(tarball_path):
+        os.unlink(tarball_path)
+    print(f"{prefix}Creating tarball: {tarball_name}")
+    subprocess.run(["tar", "-czf", tarball_path, "-C", staging_dir, "."], check=True)
+
     record_package_build(
         build_dir=build_dir,
         pkg_name=pkg_name,

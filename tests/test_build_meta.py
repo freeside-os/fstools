@@ -11,8 +11,10 @@ from click.testing import CliRunner
 
 from fstools.build_meta import (
     compute_recipe_sha256,
+    detect_clean_git_commit,
     evaluate_live_status,
     evaluate_sandbox_status,
+    format_build_provenance_toml,
     init_packages_info,
     load_live_info,
     load_packages_info,
@@ -351,3 +353,26 @@ def test_resolve_stale_packages_and_cli(tmp_path: Path) -> None:
     res = runner.invoke(cli_main, ["pkg", "resolve", "--stale"], env=env)
     assert res.exit_code == 0, res.output
     assert res.stdout.strip().splitlines() == ["musl", "zlib", "curl"]
+
+
+def test_format_build_provenance_toml_and_clean_git_commit(tmp_path: Path) -> None:
+    import tomllib
+
+    pkg_dir = _write_pkg(tmp_path, "zlib", version="1.3.2")
+    assert detect_clean_git_commit(str(tmp_path), "zlib") is None
+
+    toml_text = format_build_provenance_toml(
+        pkg_name="zlib",
+        version="1.3.2",
+        recipe_sha256="a" * 64,
+        deps_hashes={"musl": "b" * 64},
+        src_commit="c" * 40,
+        built_at="2026-12-20T15:00:00Z",
+    )
+    parsed = tomllib.loads(toml_text)
+    assert parsed["pkg"] == "zlib"
+    assert parsed["version"] == "1.3.2"
+    assert parsed["recipe_sha256"] == "a" * 64
+    assert parsed["src_commit"] == "c" * 40
+    assert parsed["deps"] == {"musl": "b" * 64}
+    assert pkg_dir.is_dir()

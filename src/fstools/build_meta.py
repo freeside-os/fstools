@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tomllib
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -222,6 +223,79 @@ def get_current_tarball_sha256(
     return None
 
 
+def collect_deps_hashes(
+    pkg_name: str,
+    transitive_deps: Set[str],
+    output_dir: str,
+    manifests: Dict[str, Any],
+    packages_info: Dict[str, Dict[str, Any]],
+) -> Dict[str, str]:
+    """Collect current tarball SHA256 hashes for transitive dependencies."""
+    deps_hashes: Dict[str, str] = {}
+    for dep in sorted(transitive_deps):
+        if dep == pkg_name:
+            continue
+        dep_manifest = manifests.get(dep)
+        if dep_manifest is None:
+            continue
+        dep_sha = get_current_tarball_sha256(
+            dep, dep_manifest.package.version, output_dir, packages_info
+        )
+        if dep_sha is not None:
+            deps_hashes[dep] = dep_sha
+    return deps_hashes
+
+
+def detect_clean_git_commit(packages_dir: str, pkg_name: str) -> Optional[str]:
+    """Return HEAD commit SHA if packages_dir is a git repo and pkg_name has no uncommitted changes."""
+    try:
+        st = subprocess.run(
+            ["git", "-C", packages_dir, "status", "--porcelain", "--", pkg_name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if st.returncode != 0 or st.stdout.strip():
+            return None
+        head = subprocess.run(
+            ["git", "-C", packages_dir, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if head.returncode != 0:
+            return None
+        sha = head.stdout.strip()
+        return sha if len(sha) == 40 else None
+    except OSError:
+        return None
+
+
+def format_build_provenance_toml(
+    pkg_name: str,
+    version: str,
+    recipe_sha256: str,
+    deps_hashes: Dict[str, str],
+    src_commit: Optional[str] = None,
+    built_at: Optional[str] = None,
+) -> str:
+    """Format meta/build.toml embedded inside compiled package tarballs."""
+    lines: List[str] = [
+        f"pkg = {_format_str(str(pkg_name))}",
+        f"version = {_format_str(str(version))}",
+        f"recipe_sha256 = {_format_str(str(recipe_sha256))}",
+    ]
+    if src_commit:
+        lines.append(f"src_commit = {_format_str(str(src_commit))}")
+    lines.append(f"built_at = {_format_str(built_at or _utc_now_iso())}")
+    lines.append("")
+    lines.append("[deps]")
+    for dep_name in sorted(deps_hashes.keys()):
+        lines.append(f"{_format_key(dep_name)} = {_format_str(str(deps_hashes[dep_name]))}")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def record_package_build(
     build_dir: str,
     pkg_name: str,
@@ -238,18 +312,9 @@ def record_package_build(
     if packages_info is None:
         packages_info = load_packages_info(build_dir)
 
-    deps_hashes: Dict[str, str] = {}
-    for dep in sorted(transitive_deps):
-        if dep == pkg_name:
-            continue
-        dep_manifest = manifests.get(dep)
-        if dep_manifest is None:
-            continue
-        dep_sha = get_current_tarball_sha256(
-            dep, dep_manifest.package.version, output_dir, packages_info
-        )
-        if dep_sha is not None:
-            deps_hashes[dep] = dep_sha
+    deps_hashes = collect_deps_hashes(
+        pkg_name, transitive_deps, output_dir, manifests, packages_info
+    )
 
     record: Dict[str, Any] = {
         "version": str(version),
