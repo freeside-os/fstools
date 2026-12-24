@@ -649,7 +649,7 @@ def generate_files_ledger(staging_dir: str) -> str:
                 f"uid = {uid}\n"
                 f"gid = {gid}\n"
             )
-    return "\n".join(entries)
+    return "\n".join(entries) if entries else "files = []\n"
 
 
 def install_package(tarball_path: str, prefix: str = ""):
