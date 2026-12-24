@@ -587,6 +587,18 @@ def verify_package(pkg_name: str, all_pkg_dirs: set, manifests: dict, packages_d
 # Operational Logic: BUILD
 # ==============================================================================
 
+def _format_symlink_entry(path_str: str, full_path: str, lstat_info: os.stat_result) -> str:
+    target = os.readlink(full_path)
+    return (
+        f"[[files]]\n"
+        f"path = {json.dumps(path_str)}\n"
+        f'type = "symlink"\n'
+        f"target = {json.dumps(target)}\n"
+        f"uid = {lstat_info.st_uid}\n"
+        f"gid = {lstat_info.st_gid}\n"
+    )
+
+
 def generate_files_ledger(staging_dir: str) -> str:
     """Generates the meta/files.toml file registry list."""
     entries = []
@@ -601,6 +613,17 @@ def generate_files_ledger(staging_dir: str) -> str:
         if rel_root == ".":
             dirs[:] = [d for d in dirs if d != "meta"]
 
+        real_dirs = []
+        for d in dirs:
+            full_path = os.path.join(root, d)
+            if os.path.islink(full_path):
+                lstat_info = os.lstat(full_path)
+                rel_path = os.path.relpath(full_path, staging_dir)
+                entries.append(_format_symlink_entry(f"./{rel_path}", full_path, lstat_info))
+            else:
+                real_dirs.append(d)
+        dirs[:] = real_dirs
+
         for file in files:
             full_path = os.path.join(root, file)
             lstat_info = os.lstat(full_path)
@@ -608,15 +631,7 @@ def generate_files_ledger(staging_dir: str) -> str:
             path_str = f"./{rel_path}"
 
             if os.path.islink(full_path):
-                target = os.readlink(full_path)
-                entries.append(
-                    f"[[files]]\n"
-                    f"path = {json.dumps(path_str)}\n"
-                    f'type = "symlink"\n'
-                    f"target = {json.dumps(target)}\n"
-                    f"uid = {lstat_info.st_uid}\n"
-                    f"gid = {lstat_info.st_gid}\n"
-                )
+                entries.append(_format_symlink_entry(path_str, full_path, lstat_info))
                 continue
 
             if not stat.S_ISREG(lstat_info.st_mode):

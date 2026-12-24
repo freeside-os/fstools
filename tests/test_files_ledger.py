@@ -61,3 +61,36 @@ def test_generate_files_ledger_handles_files_symlinks_hardlinks_and_meta(tmp_pat
     assert abs_rec["type"] == "symlink"
     assert abs_rec["target"] == "/usr/bin/busybox"
     assert "sha256" not in abs_rec
+
+
+def test_generate_files_ledger_handles_directory_symlinks(tmp_path: Path):
+    staging = tmp_path / "staging"
+    (staging / "usr" / "share" / "terminfo").mkdir(parents=True)
+    (staging / "usr" / "lib").mkdir(parents=True)
+    (staging / "etc" / "xdg" / "systemd").mkdir(parents=True)
+
+    term_file = staging / "usr" / "share" / "terminfo" / "xterm"
+    term_file.write_bytes(b"terminfo")
+
+    # Relative symlink pointing to an existing directory inside staging
+    rel_dir_link = staging / "usr" / "lib" / "terminfo"
+    os.symlink("../share/terminfo", rel_dir_link)
+
+    # Absolute symlink pointing to an existing directory outside staging
+    abs_dir_link = staging / "etc" / "xdg" / "systemd" / "user"
+    os.symlink("/tmp", abs_dir_link)
+
+    ledger_toml = generate_files_ledger(str(staging))
+    parsed = tomllib.loads(ledger_toml)
+    records = {entry["path"]: entry for entry in parsed["files"]}
+
+    rel_rec = records["./usr/lib/terminfo"]
+    assert rel_rec["type"] == "symlink"
+    assert rel_rec["target"] == "../share/terminfo"
+
+    abs_rec = records["./etc/xdg/systemd/user"]
+    assert abs_rec["type"] == "symlink"
+    assert abs_rec["target"] == "/tmp"
+
+    assert "./usr/share/terminfo/xterm" in records
+    assert "./usr/lib/terminfo/xterm" not in records
