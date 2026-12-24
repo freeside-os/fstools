@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from pathlib import Path
 from typing import Dict
 
@@ -314,7 +315,7 @@ def test_build_package_impl_tracks_rebuilt_and_skips_fresh(
         if cmd and cmd[0] == "tar":
             # cmd = ["tar", "-czf", tarball_path, "-C", staging_dir, "."]
             Path(cmd[2]).write_bytes(b"built-tarball")
-        return None
+        return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(pkg_mod.subprocess, "run", fake_run)
 
