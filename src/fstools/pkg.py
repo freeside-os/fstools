@@ -69,6 +69,7 @@ class PackageInfo:
     description: str
     dependencies: List[str] = field(default_factory=list)
     group: Optional[str] = None
+    meta: bool = False
 
 @dataclass
 class SecurityInfo:
@@ -98,7 +99,8 @@ def load_manifest(manifest_path: str) -> PackageManifest:
         version=str(pkg_data.get("version")),
         description=pkg_data.get("description", ""),
         dependencies=pkg_data.get("dependencies", []),
-        group=pkg_data.get("group")
+        group=pkg_data.get("group"),
+        meta=bool(pkg_data.get("meta", False)),
     )
     
     sources = []
@@ -958,6 +960,11 @@ def build_package_impl(
 
     print(f"{prefix}Generating files.toml ledger...")
     ledger_content = generate_files_ledger(staging_dir)
+    if ledger_content.strip() == "files = []" and not manifest.package.meta:
+        raise RuntimeError(
+            f"Package '{pkg_name}' produced 0 payload files in DESTDIR "
+            "(set 'meta = true' under [package] if this is intentionally a meta-package)."
+        )
     with open(os.path.join(staging_dir, "meta/files.toml"), "w", encoding="utf-8") as f:
         f.write(ledger_content)
 

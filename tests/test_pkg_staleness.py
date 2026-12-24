@@ -315,6 +315,12 @@ def test_build_package_impl_tracks_rebuilt_and_skips_fresh(
         if cmd and cmd[0] == "tar":
             # cmd = ["tar", "-czf", tarball_path, "-C", staging_dir, "."]
             Path(cmd[2]).write_bytes(b"built-tarball")
+        elif cmd and "package" in cmd:
+            destdir = kwargs.get("env", {}).get("DESTDIR")
+            if destdir:
+                bin_dir = Path(destdir) / "usr" / "bin"
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                (bin_dir / "dummy").write_text("ok", encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(pkg_mod.subprocess, "run", fake_run)
@@ -352,3 +358,29 @@ def test_build_package_impl_tracks_rebuilt_and_skips_fresh(
     )
     assert "zlib" not in rebuilt_packages
     assert len(installed) == 3
+
+
+def test_build_package_impl_rejects_empty_payload_unless_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    packages_dir = tmp_path / "packages"
+    build_dir = tmp_path / "build"
+    output_dir = tmp_path / "output"
+
+    _write_pkg(packages_dir, "empty-pkg", version="1.0.0", mtime=T_OLD)
+    monkeypatch.setattr(pkg_mod, "install_package", lambda tb_path, prefix="": None)
+    monkeypatch.setattr(
+        pkg_mod.subprocess,
+        "run",
+        lambda cmd, *args, **kwargs: subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+
+    manifests = load_all_manifests(str(packages_dir))
+    with pytest.raises(RuntimeError, match="produced 0 payload files"):
+        build_package_impl(
+            "empty-pkg",
+            str(packages_dir),
+            str(build_dir),
+            str(output_dir),
+            manifests=manifests,
+        )
