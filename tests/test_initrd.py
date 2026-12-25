@@ -31,11 +31,12 @@ def test_inject_etc_overlay_units(tmp_path: Path):
         "/dev/disk/by-label/freeside_system /sysroot/var"
     ) in svc_text
     assert "ExecStart=/usr/bin/systemd-tmpfiles --create /etc/freeside/initrd-etc-overlay.conf" in svc_text
+    assert "ExecStart=/usr/bin/rm -rf /sysroot/var/lib/freeside/etc-work/index" in svc_text
     assert (
         "ExecStart=/usr/bin/mount -t overlay overlay -o "
         "lowerdir=/sysroot/usr/share/freeside/etc,"
         "upperdir=/sysroot/var/lib/freeside/mutable-etc,"
-        "workdir=/sysroot/var/lib/freeside/etc-work,redirect_dir=on,index=on,xino=on /sysroot/etc"
+        "workdir=/sysroot/var/lib/freeside/etc-work,redirect_dir=on,index=off,xino=on /sysroot/etc"
     ) in svc_text
 
     # Ensure no .mount units are created (which would synthesize implicit .device waits)
