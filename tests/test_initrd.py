@@ -30,8 +30,11 @@ def test_inject_etc_overlay_units(tmp_path: Path):
         "ExecStart=/usr/bin/mount -t btrfs -o subvol=@var,compress=zstd:3 "
         "/dev/disk/by-label/freeside_system /sysroot/var"
     ) in svc_text
-    assert "ExecStart=/usr/bin/systemd-tmpfiles --create /etc/freeside/initrd-etc-overlay.conf" in svc_text
-    assert "ExecStart=/usr/bin/rm -rf /sysroot/var/lib/freeside/etc-work/index" in svc_text
+    conf_text = (tmp_path / "etc/freeside/initrd-etc-overlay.conf").read_text()
+    assert "R /sysroot/var/lib/freeside/etc-work/index - - - - -" in conf_text
+
+    assert "ExecStart=/usr/bin/systemd-tmpfiles --create --remove /etc/freeside/initrd-etc-overlay.conf" in svc_text
+    assert "/usr/bin/rm" not in svc_text
     assert (
         "ExecStart=/usr/bin/mount -t overlay overlay -o "
         "lowerdir=/sysroot/usr/share/freeside/etc,"

@@ -223,6 +223,7 @@ def inject_etc_overlay_units(staging_dir: str) -> None:
             "d /sysroot/var/lib/freeside 0755 root root - -\n"
             "d /sysroot/var/lib/freeside/mutable-etc 0755 root root - -\n"
             "d /sysroot/var/lib/freeside/etc-work 0700 root root - -\n"
+            "R /sysroot/var/lib/freeside/etc-work/index - - - - -\n"
         )
 
     systemd_sys = os.path.join(staging_dir, "etc/systemd/system")
@@ -246,8 +247,7 @@ def inject_etc_overlay_units(staging_dir: str) -> None:
             "Type=oneshot\n"
             "RemainAfterExit=yes\n"
             "ExecStart=/usr/bin/mount -t btrfs -o subvol=@var,compress=zstd:3 /dev/disk/by-label/freeside_system /sysroot/var\n"
-            "ExecStart=/usr/bin/systemd-tmpfiles --create /etc/freeside/initrd-etc-overlay.conf\n"
-            "ExecStart=/usr/bin/rm -rf /sysroot/var/lib/freeside/etc-work/index\n"
+            "ExecStart=/usr/bin/systemd-tmpfiles --create --remove /etc/freeside/initrd-etc-overlay.conf\n"
             "ExecStart=/usr/bin/mount -t overlay overlay -o lowerdir=/sysroot/usr/share/freeside/etc,upperdir=/sysroot/var/lib/freeside/mutable-etc,workdir=/sysroot/var/lib/freeside/etc-work,redirect_dir=on,index=off,xino=on /sysroot/etc\n"
             "\n"
             "[Install]\n"
