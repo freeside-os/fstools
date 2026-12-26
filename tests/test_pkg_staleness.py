@@ -384,3 +384,46 @@ def test_build_package_impl_rejects_empty_payload_unless_meta(
             str(output_dir),
             manifests=manifests,
         )
+
+
+def test_build_package_impl_scopes_destdir_to_package_target_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    packages_dir = tmp_path / "packages"
+    build_dir = tmp_path / "build"
+    output_dir = tmp_path / "output"
+
+    _write_pkg(packages_dir, "rust-pkg", version="1.0.0", mtime=T_OLD)
+    monkeypatch.setenv("DESTDIR", "/leaked/from/caller")
+    monkeypatch.setattr(pkg_mod, "install_package", lambda tb_path, prefix="": None)
+
+    seen_envs: dict[str, dict[str, str]] = {}
+
+    def fake_run(cmd, *args, **kwargs):
+        if cmd and cmd[0] == "tar":
+            Path(cmd[2]).write_bytes(b"built-tarball")
+        elif cmd and cmd[0] == "just":
+            target = cmd[-1]
+            env = dict(kwargs.get("env") or {})
+            seen_envs[target] = env
+            if target == "package":
+                destdir = env.get("DESTDIR")
+                assert destdir
+                bin_dir = Path(destdir) / "usr" / "bin"
+                bin_dir.mkdir(parents=True, exist_ok=True)
+                (bin_dir / "rust-pkg").write_text("ok", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(pkg_mod.subprocess, "run", fake_run)
+
+    manifests = load_all_manifests(str(packages_dir))
+    assert build_package_impl(
+        "rust-pkg",
+        str(packages_dir),
+        str(build_dir),
+        str(output_dir),
+        manifests=manifests,
+    )
+    assert "DESTDIR" not in seen_envs["build"]
+    assert seen_envs["package"].get("DESTDIR")
+    assert seen_envs["package"]["DESTDIR"] != "/leaked/from/caller"

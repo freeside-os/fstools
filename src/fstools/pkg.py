@@ -909,16 +909,21 @@ def build_package_impl(
 
     shutil.copy(os.path.join(pkg_dir, "package.justfile"), os.path.join(ws, "package.justfile"))
 
-    env = os.environ.copy()
-    env["PKG_NAME"] = pkg_name
-    env["PKG_VERSION"] = pkg_version
-    env["PKG_DESCRIPTION"] = pkg_description
-    env["PKG_DEPENDENCIES"] = pkg_dependencies
-    env["PKG_GROUP"] = pkg_group
-    env["DESTDIR"] = dest_dir
-    
+    build_env = os.environ.copy()
+    build_env["PKG_NAME"] = pkg_name
+    build_env["PKG_VERSION"] = pkg_version
+    build_env["PKG_DESCRIPTION"] = pkg_description
+    build_env["PKG_DEPENDENCIES"] = pkg_dependencies
+    build_env["PKG_GROUP"] = pkg_group
+    # Never leak DESTDIR into the `build` phase — tools like `cmake --install`
+    # inside Cargo `build.rs` (e.g. libz-ng-sys) redirect artifacts into $DESTDIR.
+    build_env.pop("DESTDIR", None)
+
     for k, v in manifest.build.environment.items():
-        env[k] = str(v)
+        build_env[k] = str(v)
+
+    package_env = build_env.copy()
+    package_env["DESTDIR"] = dest_dir
 
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     logs_dir = os.path.join(build_dir, "logs")
@@ -932,7 +937,7 @@ def build_package_impl(
             print(f"{prefix}Running: just build")
             subprocess.run(
                 ["just", "-f", os.path.join(ws, "package.justfile"), "-d", src_dir, "build"], 
-                env=env, 
+                env=build_env, 
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 check=True
@@ -940,7 +945,7 @@ def build_package_impl(
             print(f"{prefix}Running: just package")
             subprocess.run(
                 ["just", "-f", os.path.join(ws, "package.justfile"), "-d", src_dir, "package"], 
-                env=env, 
+                env=package_env, 
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 check=True
