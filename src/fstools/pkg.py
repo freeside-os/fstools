@@ -1,3 +1,10 @@
+import codecs
+import encodings.ascii  # noqa: F401
+import encodings.idna  # noqa: F401
+import encodings.latin_1  # noqa: F401
+import encodings.punycode  # noqa: F401
+import encodings.utf_8  # noqa: F401
+import stringprep  # noqa: F401
 import glob
 import os
 import stat
@@ -28,6 +35,12 @@ from fstools.build_meta import (
     load_packages_info,
     record_package_build,
 )
+
+# Preload codec entries before install_package() can replace /usr's Python stdlib
+# while fstools is still running inside the sandbox.
+for _encoding in ("idna", "ascii", "utf-8", "latin-1"):
+    codecs.lookup(_encoding)
+del _encoding
 
 VALID_GROUPS = {
     "base", 
