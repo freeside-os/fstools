@@ -118,7 +118,10 @@ def build_sandbox_cmd(ctx, output, allow_stale):
 
     # ── Step 3: Extract all tarballs into fresh staging directory ─────────
     sandbox_dir = os.path.join(cfg.build_dir, "sandbox")
-    if os.path.exists(sandbox_dir):
+    if os.path.islink(sandbox_dir):
+        click.echo(f"  Removing existing sandbox symlink: {sandbox_dir}")
+        os.unlink(sandbox_dir)
+    elif os.path.exists(sandbox_dir):
         click.echo(f"  Removing existing sandbox directory: {sandbox_dir}")
         shutil.rmtree(sandbox_dir)
     os.makedirs(sandbox_dir)

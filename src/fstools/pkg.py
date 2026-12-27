@@ -76,6 +76,16 @@ class SecurityInfo:
     cpe: Optional[str] = None
     purl: Optional[str] = None
     ignore_cves: List[str] = field(default_factory=list)
+    skip_audit: bool = False
+
+@dataclass
+class UpstreamInfo:
+    github: Optional[str] = None
+    pypi: Optional[str] = None
+    gitlab: Optional[str] = None
+    anitya_id: Optional[int] = None
+    anitya_project: Optional[str] = None
+    ignore: bool = False
 
 @dataclass
 class PackageManifest:
@@ -83,6 +93,7 @@ class PackageManifest:
     sources: List[SourceInfo] = field(default_factory=list)
     build: BuildInfo = field(default_factory=BuildInfo)
     security: SecurityInfo = field(default_factory=SecurityInfo)
+    upstream: UpstreamInfo = field(default_factory=UpstreamInfo)
 
 # ==============================================================================
 # Helper Functions
@@ -136,9 +147,29 @@ def load_manifest(manifest_path: str) -> PackageManifest:
         ignore_cves=[str(c).strip() for c in raw_ignore if str(c).strip()]
         if isinstance(raw_ignore, list)
         else [],
+        skip_audit=bool(sec_data.get("skip_audit", False)),
     )
     
-    return PackageManifest(package=package, sources=sources, build=build, security=security)
+    up_data = data.get("upstream", {})
+    if not isinstance(up_data, dict):
+        up_data = {}
+    raw_anitya_id = up_data.get("anitya_id")
+    anitya_id: Optional[int] = None
+    if raw_anitya_id is not None and str(raw_anitya_id).strip() != "":
+        try:
+            anitya_id = int(raw_anitya_id)
+        except (TypeError, ValueError):
+            anitya_id = None
+    upstream = UpstreamInfo(
+        github=str(up_data["github"]).strip() if up_data.get("github") else None,
+        pypi=str(up_data["pypi"]).strip() if up_data.get("pypi") else None,
+        gitlab=str(up_data["gitlab"]).strip() if up_data.get("gitlab") else None,
+        anitya_id=anitya_id,
+        anitya_project=str(up_data["anitya_project"]).strip() if up_data.get("anitya_project") else None,
+        ignore=bool(up_data.get("ignore", False)),
+    )
+    
+    return PackageManifest(package=package, sources=sources, build=build, security=security, upstream=upstream)
 
 
 def load_all_manifests(packages_dir: str) -> Dict[str, PackageManifest]:
@@ -1451,14 +1482,195 @@ def create_cmd(ctx, pkgname, version, description, group):
         sys.exit(1)
 
 
+_PKG_TARBALL_RE = re.compile(
+    r"^([a-z0-9][a-z0-9._+-]*?)-(\d[0-9a-zA-Z._+-]*)-(\d+)\.tar\.gz$"
+)
+
+
+def parse_pkg_tarball_name(filename: str) -> Optional[Tuple[str, str, str]]:
+    """Parse `<pkg>-<ver>-<rel>.tar.gz` into `(name, version, release)` or None."""
+    m = _PKG_TARBALL_RE.match(filename)
+    if not m:
+        return None
+    return m.group(1), m.group(2), m.group(3)
+
+
+def scan_built_tarballs(output_dir: str) -> Dict[str, Dict[str, object]]:
+    """Scan built `.tar.gz` artifacts in `output_dir`, keeping the newest per package."""
+    built: Dict[str, Dict[str, object]] = {}
+    if not os.path.isdir(output_dir):
+        return built
+    for entry_name in os.listdir(output_dir):
+        if not entry_name.endswith(".tar.gz"):
+            continue
+        parsed = parse_pkg_tarball_name(entry_name)
+        if parsed is None:
+            continue
+        full_path = os.path.join(output_dir, entry_name)
+        if not os.path.isfile(full_path):
+            continue
+        pkg_name, version, release = parsed
+        try:
+            st = os.stat(full_path)
+            mtime = st.st_mtime
+            size_bytes = st.st_size
+        except OSError:
+            mtime = 0.0
+            size_bytes = 0
+        prev = built.get(pkg_name)
+        if prev is not None and float(prev["mtime"]) >= mtime:
+            continue
+        from datetime import timezone as _tz
+
+        built_at = (
+            datetime.fromtimestamp(mtime, tz=_tz.utc).isoformat(timespec="seconds")
+            if mtime > 0
+            else ""
+        )
+        built[pkg_name] = {
+            "version": version,
+            "release": release,
+            "filename": entry_name,
+            "size_bytes": size_bytes,
+            "mtime": mtime,
+            "built_at": built_at,
+        }
+    return built
+
+
+def _pkg_dir_modified_iso(pkg_dir: str, manifest_path: str) -> str:
+    """Return latest UTC ISO-8601 mtime among files in `pkg_dir`."""
+    from datetime import timezone as _tz
+
+    latest_mtime = 0.0
+    if os.path.isdir(pkg_dir):
+        for root, _dirs, files in os.walk(pkg_dir):
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                try:
+                    latest_mtime = max(latest_mtime, os.stat(fpath).st_mtime)
+                except OSError:
+                    continue
+    if latest_mtime <= 0:
+        try:
+            latest_mtime = os.stat(manifest_path).st_mtime
+        except OSError:
+            return ""
+    return datetime.fromtimestamp(latest_mtime, tz=_tz.utc).isoformat(timespec="seconds")
+
+
+def build_package_inventory(
+    packages_dir: str,
+    output_dir: str,
+    *,
+    group: Optional[str] = None,
+) -> Dict[str, object]:
+    """Return structured package manifests merged with built tarball metadata."""
+    manifests = load_all_manifests_safe(packages_dir)
+    built_map = scan_built_tarballs(output_dir)
+    packages: List[Dict[str, object]] = []
+    groups_set: Set[str] = set()
+
+    for name in sorted(manifests.keys()):
+        m = manifests[name]
+        pkg = m.package
+        pkg_group = pkg.group or ""
+        if pkg_group:
+            groups_set.add(pkg_group)
+        if group and pkg_group != group:
+            continue
+
+        built_info = built_map.get(name)
+        is_built = built_info is not None
+        built_version = str(built_info["version"]) if built_info else None
+        up_to_date = bool(is_built and pkg.version and built_version == pkg.version)
+        if not is_built:
+            build_status = "not_built"
+        elif up_to_date:
+            build_status = "built"
+        else:
+            build_status = "outdated"
+
+        pkg_dir = os.path.join(packages_dir, name)
+        manifest_path = os.path.join(pkg_dir, "package.manifest")
+        source_urls = [s.url.strip() for s in m.sources if s.url and s.url.strip()]
+        up = m.upstream
+        upstream_dict: Dict[str, object] = {}
+        if up.github:
+            upstream_dict["github"] = up.github
+        if up.pypi:
+            upstream_dict["pypi"] = up.pypi
+        if up.gitlab:
+            upstream_dict["gitlab"] = up.gitlab
+        if up.anitya_id is not None:
+            upstream_dict["anitya_id"] = up.anitya_id
+        if up.anitya_project:
+            upstream_dict["anitya_project"] = up.anitya_project
+        if up.ignore:
+            upstream_dict["ignore"] = True
+
+        packages.append(
+            {
+                "name": pkg.name or name,
+                "version": pkg.version,
+                "manifest_version": pkg.version,
+                "group": pkg_group,
+                "description": pkg.description,
+                "dependencies": list(pkg.dependencies),
+                "source_urls": source_urls,
+                "upstream": upstream_dict,
+                "modified_at": _pkg_dir_modified_iso(pkg_dir, manifest_path),
+                "built": is_built,
+                "built_version": built_version,
+                "built_release": built_info["release"] if built_info else None,
+                "built_filename": built_info["filename"] if built_info else None,
+                "built_size_bytes": built_info["size_bytes"] if built_info else 0,
+                "built_at": built_info["built_at"] if built_info else "",
+                "up_to_date": up_to_date,
+                "build_status": build_status,
+            }
+        )
+
+    built_count = sum(1 for p in packages if p["build_status"] == "built")
+    outdated_count = sum(1 for p in packages if p["build_status"] == "outdated")
+    not_built_count = sum(1 for p in packages if p["build_status"] == "not_built")
+
+    return {
+        "packages": packages,
+        "groups": sorted(groups_set),
+        "packages_dir": packages_dir,
+        "output_dir": output_dir,
+        "summary": {
+            "total": len(packages),
+            "built": built_count,
+            "outdated": outdated_count,
+            "not_built": not_built_count,
+        },
+    }
+
+
 @pkg_group.command(name="list")
 @click.option("--group", help="List all packages in a given group")
 @click.option("--groups", is_flag=True, help="List only the names of the groups")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON inventory (manifests + built artifacts).")
 @click.pass_context
-def list_cmd(ctx, group, groups):
+def list_cmd(ctx, group, groups, as_json):
     """List package groups and packages."""
     cfg = ctx.obj["CONFIG"]
     try:
+        if as_json:
+            if groups:
+                manifests = load_all_manifests_safe(cfg.packages_dir)
+                g_names = sorted({m.package.group for m in manifests.values() if m.package.group})
+                click.echo(json.dumps({"groups": g_names}, indent=2))
+                return
+            inv = build_package_inventory(cfg.packages_dir, cfg.output_dir, group=group)
+            if group and not inv["packages"] and group not in inv["groups"]:
+                click.secho(f"Error: Group '{group}' not found", err=True, fg="red")
+                sys.exit(1)
+            click.echo(json.dumps(inv, indent=2))
+            return
+
         manifests = load_all_manifests(cfg.packages_dir)
         
         g_map = {}
@@ -1587,19 +1799,7 @@ def extract_log_diagnostics(log_content: str, tail: int = 120) -> str:
     return "\n".join(out_parts)
 
 
-def query_osv_vulnerabilities(queries: List[Dict[str, object]], timeout: int = 10) -> Dict[str, object]:
-    """Queries the OSV batch API for known vulnerabilities."""
-    if not queries:
-        return {"results": []}
-    payload = json.dumps({"queries": queries}).encode("utf-8")
-    req = urllib.request.Request(
-        "https://api.osv.dev/v1/querybatch",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+from fstools.audit import audit_packages  # noqa: E402, F401
 
 
 @pkg_group.command(name="checksum")
@@ -1655,64 +1855,91 @@ def logs_cmd(ctx, pkgname: str, tail: int):
 
 
 @pkg_group.command(name="audit")
-@click.argument("pkgname", required=False)
+@click.argument("pkgnames", nargs=-1)
+@click.option("--group", default=None, help="Audit all packages in a specific group (e.g. base).")
 @click.option("--all", "all_pkgs", is_flag=True, help="Audit all packages in the repository.")
 @click.option("--json", "as_json", is_flag=True, help="Emit structured JSON output.")
+@click.option(
+    "--min-severity",
+    type=click.Choice(["critical", "high", "medium", "low"], case_sensitive=False),
+    default="low",
+    show_default=True,
+    help="Minimum CVE severity to report.",
+)
+@click.option("--only-fixed", is_flag=True, help="Only report CVEs that have a known fixed version.")
+@click.option("--ignore", "ignored_pkgs", multiple=True, help="Package name to ignore (repeatable).")
 @click.pass_context
-def audit_cmd(ctx, pkgname: Optional[str], all_pkgs: bool, as_json: bool):
-    """Audit package manifests and query OSV security feeds for known CVEs."""
-    if pkgname and all_pkgs:
-        click.secho("Error: Cannot specify both a package name and --all", err=True, fg="red")
+def audit_cmd(
+    ctx,
+    pkgnames: Tuple[str, ...],
+    group: Optional[str],
+    all_pkgs: bool,
+    as_json: bool,
+    min_severity: str,
+    only_fixed: bool,
+    ignored_pkgs: Tuple[str, ...],
+):
+    """Audit package manifests for CVEs (via Grype SBOM) and missing checksums."""
+    if pkgnames and all_pkgs:
+        click.secho("Error: Cannot specify both package name(s) and --all", err=True, fg="red")
         sys.exit(1)
-    if not pkgname and not all_pkgs:
+    if not pkgnames and not group:
         all_pkgs = True
 
     cfg = ctx.obj["CONFIG"]
     manifests = load_all_manifests_safe(cfg.packages_dir)
-    targets = sorted(manifests.keys()) if all_pkgs else ([pkgname] if pkgname in manifests else [])
+    if pkgnames:
+        wanted = [p.strip() for p in pkgnames if p.strip()]
+        targets = [name for name in wanted if name in manifests]
+    elif group:
+        targets = sorted(name for name, m in manifests.items() if m.package.group == group)
+    else:
+        targets = sorted(manifests.keys())
 
     if not targets:
         click.secho(f"No matching packages found to audit in {cfg.packages_dir}.", err=True, fg="red")
         sys.exit(1)
 
-    queries = [
-        {"package": {"name": name, "ecosystem": "Alpine:v3.20"}, "version": manifests[name].package.version}
-        for name in targets
-    ]
-
-    osv_status = "ok"
-    vulns_by_pkg: Dict[str, List[str]] = {name: [] for name in targets}
     try:
-        resp = query_osv_vulnerabilities(queries)
-        for name, item in zip(targets, resp.get("results", [])):
-            vulns_by_pkg[name] = [v.get("id", "UNKNOWN") for v in item.get("vulns", [])]
-    except Exception as e:
-        osv_status = f"offline ({e})"
-
-    results = []
-    for name in targets:
-        m = manifests[name]
-        missing_checksums = any(
-            (s.url or s.file) and (not s.checksum or not s.checksum.value)
-            for s in m.sources
+        report = audit_packages(
+            manifests,
+            targets,
+            sbom_builder=generate_sbom,
+            min_severity=min_severity,
+            only_fixed=only_fixed,
+            ignored_packages=ignored_pkgs,
         )
-        results.append({
-            "package": name,
-            "version": m.package.version,
-            "vulnerabilities": vulns_by_pkg.get(name, []),
-            "missing_checksum": missing_checksums,
-        })
+    except Exception as exc:
+        click.secho(f"Audit failed: {exc}", err=True, fg="red")
+        sys.exit(1)
 
     if as_json:
-        click.echo(json.dumps({"osv_status": osv_status, "packages": results}, indent=2))
+        click.echo(json.dumps(report, indent=2))
         return
 
-    click.echo(f"Audit feed status: {osv_status}")
-    for r in results:
-        vulns = r["vulnerabilities"]
+    pkgs_out = report["packages"]
+    clean_count = sum(1 for r in pkgs_out if r["audit_status"] == "clean")
+    click.echo(
+        f"Audit summary: {report['scanned_count']}/{report['total_components']} scanned "
+        f"({report['vulnerable_count']} vulnerable, {clean_count} clean, "
+        f"{report['skipped_count']} skipped, {report['unscanned_count']} unscanned)"
+    )
+    order = {"vulnerable": 0, "unscanned": 1, "clean": 2, "skipped": 3}
+    for r in sorted(pkgs_out, key=lambda item: (order.get(str(item["audit_status"]), 9), str(item["package"]))):
+        st = r["audit_status"]
         warn = " [MISSING_CHECKSUM]" if r["missing_checksum"] else ""
-        if vulns:
-            click.echo(f"✗ {r['package']} ({r['version']}): CVEs {', '.join(vulns)}{warn}")
+        if st == "vulnerable":
+            findings = r["findings"]
+            preview = []
+            for f in findings[:5]:
+                fix = f", fix: {f['fixed_version']}" if f.get("fixed_version") else ""
+                preview.append(f"{f['cve_id']} ({f['severity']}{fix})")
+            extra = f" (+{len(findings) - 5} more)" if len(findings) > 5 else ""
+            click.echo(f"✗ {r['package']} ({r['version']}): {len(findings)} CVE(s) — {', '.join(preview)}{extra}{warn}")
+        elif st == "unscanned":
+            click.echo(f"? {r['package']} ({r['version']}): unscanned (missing [security].cpe or supported purl){warn}")
+        elif st == "skipped":
+            click.echo(f"- {r['package']} ({r['version']}): skipped{warn}")
         else:
             click.echo(f"✓ {r['package']} ({r['version']}): 0 known CVEs{warn}")
 
@@ -1721,242 +1948,50 @@ def audit_cmd(ctx, pkgname: Optional[str], all_pkgs: bool, as_json: bool):
 # Operational Logic & CLI: CHECK-UPDATES
 # ==============================================================================
 
-_PRERELEASE_RE = re.compile(r"(?i)(?:alpha|beta|rc\d*|pre\d*|dev\d*|snapshot|git|test)")
-_GITHUB_URL_RE = re.compile(r"^https?://github\.com/([^/]+)/([^/]+)/")
-_ARCHIVE_EXT_RE = r"(?:\.tar\.(?:xz|gz|bz2|zst|lz)|\.tgz|\.pem)"
+from fstools.upstream import (  # noqa: E402, F401
+    check_package_updates,
+    check_single_package_update as _check_single_package_update,
+    is_newer_version,
+    is_prerelease,
+    is_valid_version,
+    normalize_version,
+    parse_version_key,
+)
 
 
 def parse_version_tuple(ver: str) -> tuple:
-    """Convert a version string into a comparable tuple of (int_or_str) parts."""
-    cleaned = re.sub(r"-r\d+$", "", ver.strip())
-    parts: list[tuple[int, object]] = []
-    for token in re.split(r"[.\-_]+", cleaned):
-        if not token:
-            continue
-        if token.isdigit():
-            parts.append((0, int(token)))
-        else:
-            m = re.match(r"^(\d+)(.*)$", token)
-            if m:
-                parts.append((0, int(m.group(1))))
-                if m.group(2):
-                    parts.append((1, m.group(2).lower()))
-            else:
-                parts.append((1, token.lower()))
-    return tuple(parts)
-
-
-def is_newer_version(current: str, candidate: str) -> bool:
-    """Return True if candidate is strictly newer than current."""
-    cur_clean = re.sub(r"-r\d+$", "", current.strip()).replace("-", ".")
-    cand_clean = re.sub(r"-r\d+$", "", candidate.strip()).replace("-", ".")
-    if cur_clean == cand_clean:
-        return False
-    return parse_version_tuple(cand_clean) > parse_version_tuple(cur_clean)
-
-
-def _http_get_text(url: str, timeout: int = 10) -> str:
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "freeside-fstools/1.1 (+https://github.com/freeside-os)"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read(512 * 1024).decode("utf-8", errors="replace")
-
-
-def _extract_versions_from_directory_html(html: str, prefix: str, *, date_based: bool = False) -> list[str]:
-    escaped = re.escape(prefix)
-    if date_based:
-        pat = re.compile(rf"{escaped}-(\d{{4}}-\d{{2}}-\d{{2}}){_ARCHIVE_EXT_RE}")
-    else:
-        pat = re.compile(
-            rf"{escaped}-(\d+(?:\.\d+)+(?:[a-z]\d*)?){_ARCHIVE_EXT_RE}",
-            re.IGNORECASE,
-        )
-    found: set[str] = set()
-    for match in pat.finditer(html):
-        ver = match.group(1)
-        if _PRERELEASE_RE.search(ver):
-            continue
-        found.add(ver)
-    return sorted(found, key=parse_version_tuple)
-
-
-def _check_single_package_update(
-    name: str,
-    manifest: PackageManifest,
-    *,
-    timeout: int = 10,
-    fetcher=_http_get_text,
-) -> Dict[str, object]:
-    current = manifest.package.version
-    remote_urls = [s.url for s in manifest.sources if s.url and s.url.startswith(("http://", "https://"))]
-    primary_url = remote_urls[0] if remote_urls else ""
-
-    if not primary_url:
-        return {
-            "package": name,
-            "group": manifest.package.group or "",
-            "current": current,
-            "latest": None,
-            "status": "local",
-            "source_url": "",
-            "note": "local-only sources",
-        }
-
-    try:
-        gh = _GITHUB_URL_RE.match(primary_url)
-        if gh:
-            owner, repo = gh.group(1), gh.group(2)
-            latest: Optional[str] = None
-            try:
-                rel_data = json.loads(
-                    fetcher(f"https://api.github.com/repos/{owner}/{repo}/releases/latest", timeout=timeout)
-                )
-                tag = str(rel_data.get("tag_name") or "").strip()
-                if tag and not _PRERELEASE_RE.search(tag):
-                    latest = re.sub(rf"^(?:{re.escape(repo)}[-_]|v)", "", tag, flags=re.IGNORECASE)
-            except Exception:
-                pass
-            if not latest:
-                tags_data = json.loads(
-                    fetcher(f"https://api.github.com/repos/{owner}/{repo}/tags?per_page=15", timeout=timeout)
-                )
-                candidates = []
-                for item in tags_data if isinstance(tags_data, list) else []:
-                    tag = str(item.get("name") or "").strip()
-                    if not tag or _PRERELEASE_RE.search(tag):
-                        continue
-                    stripped = re.sub(rf"^(?:{re.escape(repo)}[-_]|v)", "", tag, flags=re.IGNORECASE)
-                    if re.match(r"^\d+(?:\.\d+)+$", stripped):
-                        candidates.append(stripped)
-                if candidates:
-                    latest = sorted(candidates, key=parse_version_tuple)[-1]
-            if latest:
-                status = "outdated" if is_newer_version(current, latest) else "up_to_date"
-                return {
-                    "package": name,
-                    "group": manifest.package.group or "",
-                    "current": current,
-                    "latest": latest,
-                    "status": status,
-                    "source_url": primary_url,
-                    "note": f"github:{owner}/{repo}",
-                }
-
-        # Directory index heuristic for tarballs and dated PEMs (GNU, kernel.org, curl.se, etc.)
-        filename = primary_url.rstrip("/").rsplit("/", 1)[-1]
-        parent_url = primary_url.rsplit("/", 1)[0] + "/"
-        is_dated = bool(re.search(r"-\d{4}-\d{2}-\d{2}\.", filename))
-        m_prefix = re.match(r"^([A-Za-z0-9_+]+?)-(\d[\d.\-_]*)" + _ARCHIVE_EXT_RE + r"$", filename)
-        if m_prefix:
-            prefix = m_prefix.group(1)
-            # If parent path ends in the version directory itself (e.g. python.org/ftp/python/3.12.11/),
-            # check the grandparent directory for version subdirectories.
-            parent_seg = parent_url.rstrip("/").rsplit("/", 1)[-1]
-            if parent_seg == current or parent_seg == f"v{current}":
-                grandparent_url = parent_url.rstrip("/").rsplit("/", 1)[0] + "/"
-                html = fetcher(grandparent_url, timeout=timeout)
-                dir_vers = [
-                    m.group(1)
-                    for m in re.finditer(r'href="(\d+\.\d+(?:\.\d+)?)/"', html)
-                    if not _PRERELEASE_RE.search(m.group(1))
-                ]
-                if dir_vers:
-                    latest = sorted(set(dir_vers), key=parse_version_tuple)[-1]
-                    status = "outdated" if is_newer_version(current, latest) else "up_to_date"
-                    return {
-                        "package": name,
-                        "group": manifest.package.group or "",
-                        "current": current,
-                        "latest": latest,
-                        "status": status,
-                        "source_url": primary_url,
-                        "note": grandparent_url,
-                    }
-            html = fetcher(parent_url, timeout=timeout)
-            versions = _extract_versions_from_directory_html(html, prefix, date_based=is_dated)
-            if versions:
-                latest_raw = versions[-1]
-                latest_norm = latest_raw.replace("-", ".") if is_dated else latest_raw
-                status = "outdated" if is_newer_version(current, latest_norm) else "up_to_date"
-                return {
-                    "package": name,
-                    "group": manifest.package.group or "",
-                    "current": current,
-                    "latest": latest_norm,
-                    "status": status,
-                    "source_url": primary_url,
-                    "note": parent_url,
-                }
-
-        return {
-            "package": name,
-            "group": manifest.package.group or "",
-            "current": current,
-            "latest": None,
-            "status": "unknown",
-            "source_url": primary_url,
-            "note": "could not auto-detect upstream version from source URL",
-        }
-    except Exception as exc:
-        return {
-            "package": name,
-            "group": manifest.package.group or "",
-            "current": current,
-            "latest": None,
-            "status": "unknown",
-            "source_url": primary_url,
-            "note": str(exc),
-        }
-
-
-def check_package_updates(
-    manifests: Dict[str, PackageManifest],
-    targets: List[str],
-    *,
-    timeout: int = 10,
-    max_workers: int = 8,
-    fetcher=_http_get_text,
-) -> List[Dict[str, object]]:
-    """Check upstream versions for a list of packages concurrently."""
-    from concurrent.futures import ThreadPoolExecutor
-
-    if not targets:
-        return []
-    workers = max(1, min(max_workers, len(targets)))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {
-            name: pool.submit(
-                _check_single_package_update,
-                name,
-                manifests[name],
-                timeout=timeout,
-                fetcher=fetcher,
-            )
-            for name in targets
-            if name in manifests
-        }
-        results = [futures[name].result() for name in targets if name in futures]
-    order = {"outdated": 0, "unknown": 1, "up_to_date": 2, "local": 3}
-    results.sort(key=lambda r: (order.get(str(r["status"]), 9), str(r["package"])))
-    return results
+    """Backward-compatible wrapper around `parse_version_key`."""
+    return parse_version_key(ver)
 
 
 @pkg_group.command(name="check-updates")
-@click.argument("pkgname", required=False)
+@click.argument("pkgnames", nargs=-1)
 @click.option("--group", default=None, help="Check all packages in a specific group (e.g. base).")
 @click.option("--all", "all_pkgs", is_flag=True, help="Check all packages in the repository.")
 @click.option("--json", "as_json", is_flag=True, help="Emit structured JSON output.")
 @click.option("--timeout", default=10, show_default=True, type=int, help="Per-request HTTP timeout in seconds.")
+@click.option("--workers", default=8, show_default=True, type=int, help="Maximum concurrent HTTP workers.")
+@click.option("--include-prereleases", is_flag=True, help="Include alpha/beta/rc/pre versions as update candidates.")
+@click.option("--ignore", "ignored_pkgs", multiple=True, help="Package name to mark as ignored (repeatable).")
 @click.pass_context
-def check_updates_cmd(ctx, pkgname: Optional[str], group: Optional[str], all_pkgs: bool, as_json: bool, timeout: int):
-    """Check upstream versions in parallel for a package, group, or all packages."""
+def check_updates_cmd(
+    ctx,
+    pkgnames: Tuple[str, ...],
+    group: Optional[str],
+    all_pkgs: bool,
+    as_json: bool,
+    timeout: int,
+    workers: int,
+    include_prereleases: bool,
+    ignored_pkgs: Tuple[str, ...],
+):
+    """Check upstream versions in parallel for package(s), a group, or all packages."""
     cfg = ctx.obj["CONFIG"]
     manifests = load_all_manifests_safe(cfg.packages_dir)
 
-    if pkgname:
-        targets = [pkgname] if pkgname in manifests else []
+    if pkgnames:
+        wanted = [p.strip() for p in pkgnames if p.strip()]
+        targets = [name for name in wanted if name in manifests]
     elif group:
         targets = sorted(
             name for name, m in manifests.items() if m.package.group == group
@@ -1968,11 +2003,20 @@ def check_updates_cmd(ctx, pkgname: Optional[str], group: Optional[str], all_pkg
         click.secho("No matching packages found to check.", err=True, fg="red")
         sys.exit(1)
 
-    results = check_package_updates(manifests, targets, timeout=timeout)
+    results = check_package_updates(
+        manifests,
+        targets,
+        timeout=timeout,
+        max_workers=workers,
+        include_prereleases=include_prereleases,
+        ignored_packages=ignored_pkgs,
+    )
     counts = {
         "outdated": sum(1 for r in results if r["status"] == "outdated"),
         "up_to_date": sum(1 for r in results if r["status"] == "up_to_date"),
+        "ignored": sum(1 for r in results if r["status"] == "ignored"),
         "local": sum(1 for r in results if r["status"] == "local"),
+        "error": sum(1 for r in results if r["status"] == "error"),
         "unknown": sum(1 for r in results if r["status"] == "unknown"),
     }
 
@@ -1983,20 +2027,26 @@ def check_updates_cmd(ctx, pkgname: Optional[str], group: Optional[str], all_pkg
     click.echo(
         f"Checked {len(results)} package(s): "
         f"{counts['outdated']} outdated, {counts['up_to_date']} up-to-date, "
-        f"{counts['local']} local, {counts['unknown']} unknown."
+        f"{counts['ignored']} ignored, {counts['local']} local, "
+        f"{counts['error']} error, {counts['unknown']} unknown."
     )
     for r in results:
         st = r["status"]
         pkg = r["package"]
         cur = r["current"]
         lat = r["latest"]
+        prov = f"[{r['provider']}] " if r.get("provider") else ""
         url = r["source_url"]
         if st == "outdated":
-            click.echo(f"↑ {pkg:<22} {cur} -> {lat}  ({url})")
+            click.echo(f"↑ {pkg:<22} {cur} -> {lat}  {prov}({url})")
         elif st == "up_to_date":
-            click.echo(f"✓ {pkg:<22} {cur} (up-to-date)")
+            click.echo(f"✓ {pkg:<22} {cur} {prov}(up-to-date)")
+        elif st == "ignored":
+            click.echo(f"- {pkg:<22} {cur} (ignored)")
         elif st == "local":
             click.echo(f"- {pkg:<22} {cur} (local-only)")
+        elif st == "error":
+            click.echo(f"! {pkg:<22} {cur} (error: {r['note']})  [{url}]")
         else:
             click.echo(f"? {pkg:<22} {cur} (unknown: {r['note']})  [{url}]")
 
@@ -2031,7 +2081,7 @@ def _resolve_cpe(manifest: PackageManifest) -> Optional[str]:
     parts = cpe.split(":")
     # cpe:2.3:a:vendor:product:version:...
     if len(parts) >= 6 and parts[0] == "cpe" and parts[1] == "2.3" and parts[5] in {"*", "-"}:
-        parts[5] = manifest.package.version
+        parts[5] = re.sub(r"-r\d+$", "", manifest.package.version)
         return ":".join(parts)
     return cpe
 
