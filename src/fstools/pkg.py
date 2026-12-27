@@ -1120,7 +1120,7 @@ def resolve_stale_packages(
     build_dir: str,
     output_dir: str,
 ) -> Tuple[List[str], List[Tuple[str, str]]]:
-    """Resolve all stale built packages, any built packages depending on them, and their sandbox deps."""
+    """Resolve all stale and missing packages, packages depending on them, and their sandbox deps."""
     manifests = load_all_manifests(packages_dir)
     packages_info = load_packages_info(build_dir)
     ordered_all = _toposort_packages(set(manifests.keys()), manifests)
@@ -1130,8 +1130,11 @@ def resolve_stale_packages(
 
     for pkg_name in ordered_all:
         manifest = manifests[pkg_name]
-        tarball_path = os.path.join(output_dir, f"{pkg_name}-{manifest.package.version}-1.tar.gz")
+        tarball_name = f"{pkg_name}-{manifest.package.version}-1.tar.gz"
+        tarball_path = os.path.join(output_dir, tarball_name)
         if not os.path.isfile(tarball_path):
+            stale_targets.append((pkg_name, f"missing tarball {tarball_name}"))
+            rebuilt_sim.add(pkg_name)
             continue
 
         reason = check_package_staleness(
@@ -1165,7 +1168,7 @@ def resolve_stale_packages(
 @click.option("--pkg", help="Resolve dependencies for a single package")
 @click.option("--group", help="Resolve dependencies for a package group")
 @click.option("--dependents", help="Resolve all packages that depend on a given package")
-@click.option("--stale", is_flag=True, help="Resolve stale packages and their built dependents")
+@click.option("--stale", is_flag=True, help="Resolve stale/missing packages and their dependents")
 @click.argument("groups", nargs=-1)
 @click.pass_context
 def resolve_cmd(ctx, pkg, group, dependents, stale, groups):
@@ -1257,7 +1260,7 @@ def _build_ordered_packages(
 @click.option("--pkg", help="Build a single package")
 @click.option("--group", help="Build a package group")
 @click.option("--dependents", help="Build all packages that depend on a given package")
-@click.option("--stale", is_flag=True, help="Rebuild all stale packages and their built dependents")
+@click.option("--stale", is_flag=True, help="Build all stale/missing packages and their dependents")
 @click.option("--with-deps", is_flag=True, help="Build package dependencies too")
 @click.option("--keep-all-logs", is_flag=True, help="Keep build log files even on success")
 @click.option("--keep-sandbox", is_flag=True, help="Keep the build sandbox and workspace directories")
@@ -1330,14 +1333,14 @@ def build_cmd(ctx, pkg, group, dependents, stale, with_deps, keep_all_logs, keep
             sys.exit(1)
     elif stale:
         try:
-            print("Resolving stale packages and their built dependents...")
+            print("Resolving stale/missing packages and their dependents...")
             ordered_packages, stale_targets = resolve_stale_packages(
                 cfg.packages_dir, cfg.build_dir, cfg.output_dir
             )
             if not stale_targets:
-                print("All built packages are up-to-date. Nothing to rebuild.")
+                print("All packages are up-to-date. Nothing to build.")
                 return
-            print(f"Found {len(stale_targets)} stale package(s) to rebuild:")
+            print(f"Found {len(stale_targets)} stale/missing package(s) to build:")
             for stale_pkg, reason in stale_targets:
                 print(f"  - {stale_pkg}: {reason}")
             print(f"Sandbox build order ({len(ordered_packages)} package(s)): {ordered_packages}")

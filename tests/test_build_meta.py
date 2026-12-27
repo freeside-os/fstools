@@ -331,18 +331,23 @@ def test_resolve_stale_packages_and_cli(tmp_path: Path) -> None:
             manifests[name], deps, str(output_dir), manifests,
         )
 
-    # Nothing stale initially
-    assert resolve_stale_packages(str(packages_dir), str(build_dir), str(output_dir)) == ([], [])
+    # Missing package is included in stale targets immediately (along with its deps for sandbox install)
+    ordered_missing, stale_missing = resolve_stale_packages(
+        str(packages_dir), str(build_dir), str(output_dir)
+    )
+    assert [name for name, _ in stale_missing] == ["unbuilt"]
+    assert "missing tarball unbuilt-1.0.0-1.tar.gz" in stale_missing[0][1]
+    assert ordered_missing == ["musl", "zlib", "curl", "unbuilt"]
 
-    # Make zlib stale -> zlib and curl are stale targets; musl is included for sandbox install;
-    # vim (unrelated) and unbuilt (missing tarball) are excluded
+    # Make zlib stale -> zlib, curl, and unbuilt are stale/missing targets; musl is included for
+    # sandbox install; vim (unrelated) is excluded
     (packages_dir / "zlib" / "package.justfile").write_text("build:\n\techo changed\n", encoding="utf-8")
     _set_mtime(packages_dir / "zlib" / "package.justfile", T_FIXED)
 
     ordered, stale_targets = resolve_stale_packages(str(packages_dir), str(build_dir), str(output_dir))
     stale_names = [name for name, _ in stale_targets]
-    assert stale_names == ["zlib", "curl"]
-    assert ordered == ["musl", "zlib", "curl"]
+    assert stale_names == ["zlib", "curl", "unbuilt"]
+    assert ordered == ["musl", "zlib", "curl", "unbuilt"]
 
     runner = CliRunner()
     env = {
@@ -352,7 +357,7 @@ def test_resolve_stale_packages_and_cli(tmp_path: Path) -> None:
     }
     res = runner.invoke(cli_main, ["pkg", "resolve", "--stale"], env=env)
     assert res.exit_code == 0, res.output
-    assert res.stdout.strip().splitlines() == ["musl", "zlib", "curl"]
+    assert res.stdout.strip().splitlines() == ["musl", "zlib", "curl", "unbuilt"]
 
 
 def test_format_build_provenance_toml_and_clean_git_commit(tmp_path: Path) -> None:
