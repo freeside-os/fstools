@@ -24,6 +24,8 @@ from datetime import datetime
 import json
 import click
 from fstools.common import FstoolsConfig, compute_sha256
+from fstools.staging import stage_destdir
+from fstools.strip import strip_staging_dir
 from fstools.build_meta import (
     collect_deps_hashes,
     compute_recipe_sha256,
@@ -74,6 +76,7 @@ class SourceInfo:
 class BuildInfo:
     dependencies: List[str] = field(default_factory=list)
     environment: Dict[str, str] = field(default_factory=dict)
+    strip: bool = True
 
 @dataclass
 class PackageInfo:
@@ -147,7 +150,8 @@ def load_manifest(manifest_path: str) -> PackageManifest:
     env_block = build_data.get("environment", build_data.get("env", {}))
     build = BuildInfo(
         dependencies=build_data.get("dependencies", []),
-        environment={k: str(v) for k, v in env_block.items()}
+        environment={k: str(v) for k, v in env_block.items()},
+        strip=bool(build_data.get("strip", True)),
     )
 
     sec_data = data.get("security", {})
@@ -559,6 +563,9 @@ def verify_package(pkg_name: str, all_pkg_dirs: set, manifests: dict, packages_d
             for key in misplaced_keys:
                 if key in build_data:
                     errors.append(f"Build environment variable '{key}' must be placed under [build.environment] or [build.env], not in [build] table.")
+
+            if "strip" in build_data and not isinstance(build_data["strip"], bool):
+                errors.append("[build].strip must be a boolean.")
 
     sources = data.get("sources")
     if sources is not None:
@@ -1006,21 +1013,18 @@ def build_package_impl(
                 pass
 
     staging_dir = os.path.join(ws, "staging")
-    os.makedirs(os.path.join(staging_dir, "meta"), exist_ok=True)
-    shutil.copy(manifest_path, os.path.join(staging_dir, "meta/package.manifest"))
-    
-    dest_usr = os.path.join(dest_dir, "usr")
-    if os.path.exists(dest_usr):
-        shutil.copytree(dest_usr, os.path.join(staging_dir, "usr"), symlinks=True)
-        
-    for entry in os.listdir(dest_dir):
-        if entry == "usr":
-            continue
-        entry_path = os.path.join(dest_dir, entry)
-        if os.path.isdir(entry_path):
-            shutil.copytree(entry_path, os.path.join(staging_dir, entry), symlinks=True)
-        else:
-            shutil.copy(entry_path, os.path.join(staging_dir, entry))
+    stage_destdir(dest_dir, staging_dir, manifest_path)
+
+    if manifest.build.strip:
+        strip_stats = strip_staging_dir(staging_dir, prefix=prefix)
+        if strip_stats.stripped > 0:
+            saved_mb = strip_stats.bytes_saved / (1024 * 1024)
+            print(
+                f"{prefix}Stripped {strip_stats.stripped} ELF file(s) "
+                f"(saved {saved_mb:.1f} MiB)"
+            )
+    else:
+        print(f"{prefix}Skipping binary stripping ([build].strip = false)")
 
     print(f"{prefix}Generating files.toml ledger...")
     ledger_content = generate_files_ledger(staging_dir)
