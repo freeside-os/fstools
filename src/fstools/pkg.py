@@ -650,6 +650,78 @@ def _format_symlink_entry(path_str: str, full_path: str, lstat_info: os.stat_res
     )
 
 
+def _collect_tar_members(staging_dir: str) -> List[str]:
+    """Return staging_dir paths in the exact deterministic order used by generate_files_ledger."""
+    members: List[str] = ["."]
+    meta_dir = os.path.join(staging_dir, "meta")
+    if os.path.isdir(meta_dir):
+        members.append("./meta")
+        for root, dirs, files in os.walk(meta_dir):
+            dirs.sort()
+            files.sort()
+            rel_root = os.path.relpath(root, staging_dir)
+            for d in dirs:
+                members.append(f"./{os.path.join(rel_root, d)}")
+            for fname in files:
+                members.append(f"./{os.path.join(rel_root, fname)}")
+
+    for root, dirs, files in os.walk(staging_dir):
+        dirs.sort()
+        files.sort()
+        rel_root = os.path.relpath(root, staging_dir)
+        if rel_root == "meta" or rel_root.startswith("meta" + os.sep):
+            continue
+        if rel_root == ".":
+            dirs[:] = [d for d in dirs if d != "meta"]
+        else:
+            members.append(f"./{rel_root}")
+
+        real_dirs = []
+        for d in dirs:
+            full_path = os.path.join(root, d)
+            if os.path.islink(full_path):
+                rel_path = os.path.relpath(full_path, staging_dir)
+                members.append(f"./{rel_path}")
+            else:
+                real_dirs.append(d)
+        dirs[:] = real_dirs
+
+        for fname in files:
+            full_path = os.path.join(root, fname)
+            rel_path = os.path.relpath(full_path, staging_dir)
+            members.append(f"./{rel_path}")
+
+    return members
+
+
+def create_package_tarball(staging_dir: str, tarball_path: str) -> None:
+    """Create a .tar.gz from staging_dir whose member order matches generate_files_ledger().
+
+    Passing the exact NUL-delimited traversal list to ``tar --no-recursion``
+    guarantees that for every hardlink inode group, the first entry written to
+    the archive (REGTYPE) is identical to the entry marked ``type = "file"`` in
+    ``meta/files.toml``, and all subsequent entries (LNKTYPE) match
+    ``type = "hardlink"``.
+    """
+    members = _collect_tar_members(staging_dir)
+    payload = ("\0".join(members) + "\0").encode("utf-8")
+    subprocess.run(
+        [
+            "tar",
+            "-czf",
+            tarball_path,
+            "-C",
+            staging_dir,
+            "--no-recursion",
+            "--null",
+            "-T",
+            "-",
+        ],
+        input=payload,
+        check=True,
+    )
+
+
 def generate_files_ledger(staging_dir: str) -> str:
     """Generates the meta/files.toml file registry list."""
     entries = []
@@ -1063,7 +1135,7 @@ def build_package_impl(
     if os.path.lexists(tarball_path):
         os.unlink(tarball_path)
     print(f"{prefix}Creating tarball: {tarball_name}")
-    subprocess.run(["tar", "-czf", tarball_path, "-C", staging_dir, "."], check=True)
+    create_package_tarball(staging_dir, tarball_path)
 
     record_package_build(
         build_dir=build_dir,

@@ -1,11 +1,10 @@
 import os
 import stat
-import subprocess
 import tarfile
 import tomllib
 from pathlib import Path
 
-from fstools.pkg import generate_files_ledger
+from fstools.pkg import create_package_tarball, generate_files_ledger
 from fstools.staging import stage_destdir
 
 
@@ -77,12 +76,10 @@ def test_stage_destdir_preserves_regular_files_and_hardlinks(tmp_path: Path):
     primary_ledger_path = file_entries[0]["path"]
     assert all(r["target"] == primary_ledger_path for r in hardlink_entries)
 
-    # tar -czf preserves hardlinks: 1 regular file + 4 LNKTYPE entries
+    # create_package_tarball preserves hardlinks in exact ledger order:
+    # the REGTYPE member MUST match primary_ledger_path, and all LNKTYPE members link to it.
     tarball = tmp_path / "pkg.tar.gz"
-    subprocess.run(
-        ["tar", "-czf", str(tarball), "-C", str(staging_dir), "."],
-        check=True,
-    )
+    create_package_tarball(str(staging_dir), str(tarball))
     with tarfile.open(tarball, "r:gz") as tar:
         members = {m.name: m for m in tar.getmembers()}
         git_members = [members[f"./{rel}"] for rel in git_rel_paths]
@@ -90,7 +87,16 @@ def test_stage_destdir_preserves_regular_files_and_hardlinks(tmp_path: Path):
         lnk_members = [m for m in git_members if m.islnk()]
         assert len(reg_members) == 1
         assert len(lnk_members) == 4
-        assert all(m.linkname == reg_members[0].name for m in lnk_members)
+        assert reg_members[0].name == primary_ledger_path
+        assert all(m.linkname == primary_ledger_path for m in lnk_members)
+        for rel in git_rel_paths:
+            rec = records[f"./{rel}"]
+            m = members[f"./{rel}"]
+            if rec["type"] == "file":
+                assert m.isfile()
+            elif rec["type"] == "hardlink":
+                assert m.islnk()
+                assert m.linkname == rec["target"]
 
 
 def test_stage_destdir_preserves_symlinks_without_dereferencing(tmp_path: Path):
@@ -200,3 +206,47 @@ def test_stage_destdir_copies_manifest_and_skips_top_level_meta(tmp_path: Path):
     assert staged_manifest.read_text() == expected_manifest
     assert not (staging_dir / "meta" / "extra.txt").exists()
     assert (staging_dir / "usr" / "share" / "pkg" / "meta" / "info.txt").read_text() == "keep me"
+
+
+def test_create_package_tarball_matches_ledger_hardlink_primary_across_dirs(tmp_path: Path):
+    """Regression: tar member order must match generate_files_ledger() even when
+    files and subdirectories interleave or readdir order differs from sorted order.
+    """
+    staging = tmp_path / "staging"
+    (staging / "meta").mkdir(parents=True)
+    (staging / "meta" / "package.manifest").write_text('[package]\nname = "git"\nversion = "1.0"\n')
+
+    # Case 1: Create deeper path BEFORE usr/bin/git to provoke readdir order mismatch
+    libexec = staging / "usr" / "libexec" / "git-core"
+    libexec.mkdir(parents=True)
+    unpack_bin = libexec / "git-unpack-objects"
+    unpack_bin.write_bytes(b"\x7fELF-git")
+    (staging / "usr" / "bin").mkdir(parents=True)
+    os.link(unpack_bin, staging / "usr" / "bin" / "git")
+
+    # Case 2: File in parent dir ('z_file') vs file in alphabetically earlier subdir ('a_dir/bar').
+    # os.walk visits files before subdirs -> './usr/z_file' is primary; GNU `tar --sort=name`
+    # alone would visit './usr/a_dir/bar' first and disagree with files.toml.
+    (staging / "usr" / "a_dir").mkdir(parents=True)
+    bar = staging / "usr" / "a_dir" / "bar"
+    bar.write_bytes(b"shared-payload")
+    os.link(bar, staging / "usr" / "z_file")
+
+    ledger_toml = generate_files_ledger(str(staging))
+    (staging / "meta" / "files.toml").write_text(ledger_toml)
+    records = {e["path"]: e for e in tomllib.loads(ledger_toml)["files"]}
+
+    tarball = tmp_path / "git-1.0-1.tar.gz"
+    create_package_tarball(str(staging), str(tarball))
+
+    with tarfile.open(tarball, "r:gz") as tar:
+        members = {m.name: m for m in tar.getmembers()}
+        for path, rec in records.items():
+            m = members[path]
+            if rec["type"] == "file":
+                assert m.isfile(), f"{path} declared 'file' in ledger but is {m.type!r} in tar"
+            elif rec["type"] == "hardlink":
+                assert m.islnk(), f"{path} declared 'hardlink' in ledger but is {m.type!r} in tar"
+                assert m.linkname == rec["target"]
+            elif rec["type"] == "symlink":
+                assert m.issym()
